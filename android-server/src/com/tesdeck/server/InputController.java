@@ -172,6 +172,76 @@ public final class InputController {
         inject(up, displayId);
     }
 
+    /**
+     * Navigates a VirtualDisplay to its real Android Secondary Home launcher activity
+     * (e.g., SecondaryLauncher on One UI or AOSP SecondaryHome on Pixel/generic Android).
+     */
+    public boolean launchSecondaryHome(int displayId) {
+        try {
+            String component = resolveSecondaryHomeComponent();
+            List<String> cmd = new ArrayList<>();
+            cmd.add("/system/bin/am");
+            cmd.add("start");
+            cmd.add("--display");
+            cmd.add(String.valueOf(displayId));
+            if (component != null && component.contains("/")) {
+                cmd.add("-n");
+                cmd.add(component);
+            } else {
+                cmd.add("-a");
+                cmd.add(Intent.ACTION_MAIN);
+                cmd.add("-c");
+                cmd.add(Intent.CATEGORY_SECONDARY_HOME);
+            }
+            Process proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    System.out.println("[tesdeck] home(display=" + displayId + "): " + line);
+                }
+            }
+            return proc.waitFor() == 0;
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] launchSecondaryHome error: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private String resolveSecondaryHomeComponent() {
+        try {
+            PackageManager pm = FakeContext.get().getPackageManager();
+            Intent secHome = new Intent(Intent.ACTION_MAIN);
+            secHome.addCategory(Intent.CATEGORY_SECONDARY_HOME);
+            List<ResolveInfo> infos = pm.queryIntentActivities(secHome, 0);
+            String fallback = null;
+            for (ResolveInfo ri : infos) {
+                if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                String cls = ri.activityInfo.name;
+                String comp = pkg + "/" + cls;
+                // Skip cover/subscreen SystemUI activities; prefer real launcher package
+                if (!"com.android.systemui".equals(pkg)) {
+                    return comp;
+                }
+                if (fallback == null) {
+                    fallback = comp;
+                }
+            }
+            if (fallback != null) {
+                return fallback;
+            }
+            // Fallback to default HOME launcher if no SECONDARY_HOME exists
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo ri = pm.resolveActivity(home, 0);
+            if (ri != null && ri.activityInfo != null) {
+                return ri.activityInfo.packageName + "/" + ri.activityInfo.name;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
     public boolean launchApp(String packageName, int displayId) {
         if (packageName == null || packageName.isEmpty() || !packageName.matches("[a-zA-Z0-9._]+")) {
             return false;

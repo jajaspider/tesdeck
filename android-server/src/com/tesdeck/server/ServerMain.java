@@ -114,13 +114,17 @@ public final class ServerMain implements WebServer.ControlHandler {
         webServer = new WebServer(port, webDir, this);
         webServer.start();
 
-        if (!mirrorMode && initialLaunchPackage != null && !initialLaunchPackage.isEmpty()) {
+        if (!mirrorMode) {
             controlExecutor.submit(() -> {
                 try {
                     Thread.sleep(500);
                 } catch (InterruptedException ignored) {
                 }
-                inputController.launchApp(initialLaunchPackage, displayController.getDisplayId());
+                if (initialLaunchPackage != null && !initialLaunchPackage.isEmpty()) {
+                    inputController.launchApp(initialLaunchPackage, displayController.getDisplayId());
+                } else {
+                    inputController.launchSecondaryHome(displayController.getDisplayId());
+                }
             });
         }
 
@@ -244,7 +248,15 @@ public final class ServerMain implements WebServer.ControlHandler {
                 }
                 case "key": {
                     int code = msg.optInt("code", 0);
-                    if (code > 0) {
+                    if (code == android.view.KeyEvent.KEYCODE_HOME && !displayController.isMirrorMode()) {
+                        controlExecutor.submit(() -> {
+                            boolean ok = inputController.launchSecondaryHome(displayController.getDisplayId());
+                            if (!ok) {
+                                inputController.injectKey(displayController.getDisplayId(), code);
+                            }
+                            encoder.requestSyncFrame();
+                        });
+                    } else if (code > 0) {
                         inputController.injectKey(displayController.getDisplayId(), code);
                     }
                     break;
