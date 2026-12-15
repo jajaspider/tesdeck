@@ -11,8 +11,8 @@ import android.os.Process;
 import java.lang.reflect.Method;
 
 /**
- * Provides a shell-attributed Context when running inside app_process (UID 2000).
- * Ensures DisplayManagerGlobal and other system services accept calls from com.android.shell.
+ * Provides a shell-attributed Context when running inside app_process or Shizuku UserService (UID 2000).
+ * Ensures DisplayManagerGlobal, InputManagerGlobal, and IClipboard accept calls from com.android.shell.
  */
 public final class FakeContext extends ContextWrapper {
     public static final String SHELL_PACKAGE = "com.android.shell";
@@ -21,6 +21,15 @@ public final class FakeContext extends ContextWrapper {
 
     private FakeContext(Context base) {
         super(base);
+    }
+
+    /**
+     * Initializes FakeContext using an existing Context (e.g., passed by Shizuku UserService).
+     */
+    public static synchronized void initWithBase(Context base) {
+        if (base != null) {
+            instance = new FakeContext(base);
+        }
     }
 
     public static synchronized Context get() {
@@ -32,8 +41,16 @@ public final class FakeContext extends ContextWrapper {
                 Looper.prepareMainLooper();
             }
             Class<?> activityThreadClass = Class.forName("android.app.ActivityThread");
-            Method systemMain = activityThreadClass.getDeclaredMethod("systemMain");
-            Object activityThread = systemMain.invoke(null);
+            Object activityThread = null;
+            try {
+                Method currentAt = activityThreadClass.getDeclaredMethod("currentActivityThread");
+                activityThread = currentAt.invoke(null);
+            } catch (Throwable ignored) {
+            }
+            if (activityThread == null) {
+                Method systemMain = activityThreadClass.getDeclaredMethod("systemMain");
+                activityThread = systemMain.invoke(null);
+            }
             Method getSystemContext = activityThreadClass.getDeclaredMethod("getSystemContext");
             Context systemContext = (Context) getSystemContext.invoke(activityThread);
             instance = new FakeContext(systemContext);

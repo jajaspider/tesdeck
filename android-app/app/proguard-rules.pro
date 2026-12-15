@@ -1,0 +1,2 @@
+-keep class com.tesdeck.app.TesdeckUserService { *; }
+-keep class com.tesdeck.server.** { *; }

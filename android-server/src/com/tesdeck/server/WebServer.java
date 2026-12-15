@@ -34,6 +34,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class WebServer {
     private static final String WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+    public interface StaticAssetProvider {
+        byte[] readAsset(String relativePath);
+    }
+
     public interface ControlHandler {
         void onClientConnected(WsClient client);
         void onTextMessage(WsClient client, String text);
@@ -42,7 +46,7 @@ public final class WebServer {
     }
 
     private final int port;
-    private final File webRoot;
+    private final StaticAssetProvider assetProvider;
     private final ControlHandler handler;
 
     private ServerSocket serverSocket;
@@ -51,9 +55,48 @@ public final class WebServer {
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
     public WebServer(int port, File webRoot, ControlHandler handler) {
+        this(port, fileAssetProvider(webRoot), handler);
+    }
+
+    public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler) {
         this.port = port;
-        this.webRoot = webRoot;
+        this.assetProvider = assetProvider;
         this.handler = handler;
+    }
+
+    public static StaticAssetProvider fileAssetProvider(File webRoot) {
+        if (webRoot == null || !webRoot.isDirectory()) {
+            return null;
+        }
+        return relativePath -> {
+            File target = new File(webRoot, relativePath);
+            if (!target.isFile()) {
+                return null;
+            }
+            try {
+                return readFileBytes(target);
+            } catch (IOException e) {
+                return null;
+            }
+        };
+    }
+
+    public static StaticAssetProvider classpathAssetProvider(ClassLoader loader, String prefix) {
+        final String base = prefix.endsWith("/") ? prefix : (prefix + "/");
+        return relativePath -> {
+            try (InputStream is = loader.getResourceAsStream(base + relativePath)) {
+                if (is == null) return null;
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    baos.write(buf, 0, n);
+                }
+                return baos.toByteArray();
+            } catch (IOException e) {
+                return null;
+            }
+        };
     }
 
     public void start() throws IOException {
@@ -248,7 +291,7 @@ public final class WebServer {
     }
 
     private void serveStatic(OutputStream out, String reqPath) throws IOException {
-        if (webRoot == null || !webRoot.isDirectory()) {
+        if (assetProvider == null) {
             byte[] fallback = ("<!doctype html><html><body><h2>tesdeck server running</h2>"
                     + "<p>WebSocket endpoint: <code>/ws</code> | Info: <a href='/api/info'>/api/info</a></p>"
                     + "</body></html>").getBytes(StandardCharsets.UTF_8);
@@ -260,16 +303,18 @@ public final class WebServer {
             sendHttp(out, 403, "Forbidden", "text/plain", "Forbidden".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        File target = new File(webRoot, clean.startsWith("/") ? clean.substring(1) : clean);
-        if (!target.isFile()) {
-            target = new File(webRoot, "index.html");
+        String rel = clean.startsWith("/") ? clean.substring(1) : clean;
+        String resolvedName = rel;
+        byte[] data = assetProvider.readAsset(rel);
+        if (data == null) {
+            resolvedName = "index.html";
+            data = assetProvider.readAsset("index.html");
         }
-        if (!target.isFile()) {
+        if (data == null) {
             sendHttp(out, 404, "Not Found", "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8));
             return;
         }
-        byte[] data = readFileBytes(target);
-        sendHttp(out, 200, "OK", guessMimeType(target.getName()), data);
+        sendHttp(out, 200, "OK", guessMimeType(resolvedName), data);
     }
 
     private static void sendHttp(OutputStream out, int code, String status, String contentType, byte[] body) throws IOException {
