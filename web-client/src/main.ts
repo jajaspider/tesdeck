@@ -261,6 +261,17 @@ btnDockToggle.addEventListener('click', () => {
 document.querySelectorAll<HTMLButtonElement>('[data-key]').forEach((btn) => {
   btn.addEventListener('click', () => {
     const code = Number(btn.dataset.key);
+    // In pure VirtualDisplay mode (mirror=false, decor=false), Android has no SecondaryHome
+    // launcher on the virtual display, so Home (KEYCODE_HOME=3) opens the tesdeck App Launcher.
+    if (code === 3 && serverInfo && !serverInfo.mirror && !serverInfo.decor) {
+      const opening = panelApps.classList.contains('hidden');
+      closeAllPanels();
+      if (opening) {
+        panelApps.classList.remove('hidden');
+        if (appsCache.length === 0) sendJson({ type: 'list_apps' });
+      }
+      return;
+    }
     if (code > 0) sendJson({ type: 'key', code });
   });
 });
