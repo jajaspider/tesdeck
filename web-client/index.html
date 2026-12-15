@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>tesdeck</title>
+  </head>
+  <body>
+    <div id="app">
+      <div id="stage">
+        <div id="canvas-host"></div>
+        <div id="overlay-status" class="visible">
+          <div class="status-card">
+            <div class="brand">tesdeck</div>
+            <div id="status-text">서버 연결 중...</div>
+            <button id="btn-retry" class="pill-btn hidden">다시 연결</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Vehicle-friendly floating control dock (1-A: universal non-OEM nav bar) -->
+      <aside id="dock" aria-label="tesdeck controls">
+        <button id="btn-dock-toggle" class="dock-btn" title="컨트롤 바 접기/펼치기">☰</button>
+        <div id="dock-items">
+          <button class="dock-btn" data-key="4" title="뒤로가기 (Back)">◀</button>
+          <button class="dock-btn" data-key="3" title="홈 (Home)">●</button>
+          <button class="dock-btn" data-key="187" title="최근 앱 (Recents)">■</button>
+          <div class="dock-sep"></div>
+          <button id="btn-apps" class="dock-btn" title="앱 실행기">⊞</button>
+          <button id="btn-settings" class="dock-btn" title="설정 / 화질 / 디코더">⚙</button>
+          <button id="btn-fullscreen" class="dock-btn" title="전체화면">⛶</button>
+        </div>
+      </aside>
+
+      <!-- Live Telemetry HUD -->
+      <div id="hud">
+        <span id="hud-decoder" class="badge">INIT</span>
+        <span id="hud-res">-</span>
+        <span id="hud-fps">0 fps</span>
+        <span id="hud-bps">0.0 Mbps</span>
+        <span id="hud-rtt">- ms</span>
+      </div>
+
+      <!-- App Launcher Drawer -->
+      <div id="panel-apps" class="panel hidden">
+        <div class="panel-header">
+          <span>앱 실행 (가상 디스플레이)</span>
+          <button class="close-btn" data-close="panel-apps">✕</button>
+        </div>
+        <input id="app-search" type="text" placeholder="앱 검색 (예: 티맵, YouTube, Chrome...)" />
+        <div id="app-quick-list" class="quick-row"></div>
+        <div id="app-list" class="app-grid"></div>
+      </div>
+
+      <!-- Settings / Presets Drawer -->
+      <div id="panel-settings" class="panel hidden">
+        <div class="panel-header">
+          <span>디스플레이 &amp; 디코더 설정</span>
+          <button class="close-btn" data-close="panel-settings">✕</button>
+        </div>
+
+        <div class="setting-group">
+          <label>디코더 엔진 (2-A 하이브리드)</label>
+          <div class="seg-row" id="decoder-selector">
+            <button data-decoder="auto" class="seg-btn active">Auto</button>
+            <button data-decoder="webcodecs" class="seg-btn">WebCodecs (HW)</button>
+            <button data-decoder="wasm" class="seg-btn">WASM (HTTP)</button>
+          </div>
+          <div class="hint" id="decoder-hint"></div>
+        </div>
+
+        <div class="setting-group">
+          <label>화질 / 차량 프리셋</label>
+          <div class="preset-grid">
+            <button class="preset-btn" data-w="1024" data-h="640" data-dpi="200" data-fps="15" data-br="1500000">
+              <strong>MCU2 Eco</strong><span>1024×640 · 15fps</span>
+            </button>
+            <button class="preset-btn" data-w="1280" data-h="800" data-dpi="240" data-fps="30" data-br="4000000">
+              <strong>Balanced</strong><span>1280×800 · 30fps</span>
+            </button>
+            <button class="preset-btn" data-w="1600" data-h="1000" data-dpi="280" data-fps="60" data-br="8000000">
+              <strong>MCU3 Crisp</strong><span>1600×1000 · 60fps</span>
+            </button>
+            <button class="preset-btn" id="btn-match-viewport">
+              <strong>Viewport 자동</strong><span>현재 브라우저 1:1</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <label>디스플레이 모드 (1-A / 4-A)</label>
+          <div class="toggle-row">
+            <span>물리 화면 미러링 모드 (--mirror)</span>
+            <input type="checkbox" id="chk-mirror" />
+          </div>
+          <div class="toggle-row">
+            <span>시스템 태스크바 표시 (--decor / One UI DeX)</span>
+            <input type="checkbox" id="chk-decor" />
+          </div>
+          <button id="btn-apply-mode" class="pill-btn full">모드 적용</button>
+        </div>
+
+        <div class="setting-group">
+          <button id="btn-keyframe" class="pill-btn secondary full">키프레임 즉시 요청 (화면 복구)</button>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,402 @@
+package com.tesdeck.server;
+
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Lightweight zero-dependency HTTP + RFC 6455 WebSocket server embedded in the Android daemon.
+ * Uses per-client bounded send queues that drop stale delta frames under backpressure
+ * so glass-to-glass latency never accumulates.
+ */
+public final class WebServer {
+    private static final String WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    public interface ControlHandler {
+        void onClientConnected(WsClient client);
+        void onTextMessage(WsClient client, String text);
+        JSONObject getServerInfo();
+    }
+
+    private final int port;
+    private final File webRoot;
+    private final ControlHandler handler;
+
+    private ServerSocket serverSocket;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final Set<WsClient> clients = new CopyOnWriteArraySet<>();
+    private final ExecutorService executor = Executors.newCachedThreadPool();
+
+    public WebServer(int port, File webRoot, ControlHandler handler) {
+        this.port = port;
+        this.webRoot = webRoot;
+        this.handler = handler;
+    }
+
+    public void start() throws IOException {
+        serverSocket = new ServerSocket();
+        serverSocket.setReuseAddress(true);
+        serverSocket.bind(new InetSocketAddress("0.0.0.0", port));
+        running.set(true);
+
+        executor.submit(() -> {
+            System.out.println("[tesdeck] HTTP/WS server listening on 0.0.0.0:" + port);
+            while (running.get()) {
+                try {
+                    Socket sock = serverSocket.accept();
+                    sock.setTcpNoDelay(true);
+                    executor.submit(() -> handleConnection(sock));
+                } catch (IOException e) {
+                    if (running.get()) {
+                        System.err.println("[tesdeck] Accept error: " + e.getMessage());
+                    }
+                }
+            }
+        });
+    }
+
+    public void stop() {
+        running.set(false);
+        for (WsClient client : clients) {
+            client.close();
+        }
+        clients.clear();
+        if (serverSocket != null) {
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+            }
+        }
+        executor.shutdownNow();
+    }
+
+    public void broadcastBinary(byte[] payload, boolean important) {
+        for (WsClient client : clients) {
+            client.enqueueBinary(payload, important);
+        }
+    }
+
+    public void broadcastText(String text) {
+        for (WsClient client : clients) {
+            client.enqueueText(text);
+        }
+    }
+
+    public int getClientCount() {
+        return clients.size();
+    }
+
+    private void handleConnection(Socket socket) {
+        try {
+            BufferedInputStream in = new BufferedInputStream(socket.getInputStream());
+            OutputStream out = socket.getOutputStream();
+
+            String requestLine = readLine(in);
+            if (requestLine == null || requestLine.isEmpty()) {
+                socket.close();
+                return;
+            }
+            String[] parts = requestLine.split(" ");
+            if (parts.length < 2) {
+                socket.close();
+                return;
+            }
+            String method = parts[0];
+            String rawPath = parts[1];
+            int qIdx = rawPath.indexOf('?');
+            String path = (qIdx >= 0) ? rawPath.substring(0, qIdx) : rawPath;
+
+            Map<String, String> headers = new HashMap<>();
+            String line;
+            while ((line = readLine(in)) != null && !line.isEmpty()) {
+                int colon = line.indexOf(':');
+                if (colon > 0) {
+                    String k = line.substring(0, colon).trim().toLowerCase(Locale.US);
+                    String v = line.substring(colon + 1).trim();
+                    headers.put(k, v);
+                }
+            }
+
+            if ("websocket".equalsIgnoreCase(headers.get("upgrade")) && headers.containsKey("sec-websocket-key")) {
+                handleWebSocket(socket, in, out, headers.get("sec-websocket-key"));
+                return;
+            }
+
+            if ("OPTIONS".equalsIgnoreCase(method)) {
+                sendHttp(out, 204, "No Content", "text/plain", new byte[0]);
+                socket.close();
+                return;
+            }
+
+            if ("/api/info".equals(path)) {
+                byte[] body = handler.getServerInfo().toString().getBytes(StandardCharsets.UTF_8);
+                sendHttp(out, 200, "OK", "application/json; charset=utf-8", body);
+                socket.close();
+                return;
+            }
+
+            serveStatic(out, path);
+            socket.close();
+        } catch (Throwable t) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private void handleWebSocket(Socket socket, InputStream in, OutputStream out, String wsKey) throws Exception {
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        byte[] digest = sha1.digest((wsKey + WS_MAGIC_GUID).getBytes(StandardCharsets.US_ASCII));
+        String accept = Base64.getEncoder().encodeToString(digest);
+
+        String resp = "HTTP/1.1 101 Switching Protocols\r\n"
+                + "Upgrade: websocket\r\n"
+                + "Connection: Upgrade\r\n"
+                + "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        out.write(resp.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+
+        WsClient client = new WsClient(socket, out);
+        clients.add(client);
+        executor.submit(client::writeLoop);
+        System.out.println("[tesdeck] WebSocket client connected (total=" + clients.size() + ")");
+        handler.onClientConnected(client);
+
+        try {
+            DataInputStream dis = new DataInputStream(in);
+            while (client.isOpen() && running.get()) {
+                int b0 = dis.read();
+                if (b0 < 0) break;
+                int b1 = dis.read();
+                if (b1 < 0) break;
+
+                int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7F;
+                if (len == 126) {
+                    len = dis.readUnsignedShort();
+                } else if (len == 127) {
+                    len = dis.readLong();
+                }
+                if (len > 4 * 1024 * 1024) {
+                    break;
+                }
+                byte[] maskKey = new byte[4];
+                if (masked) {
+                    dis.readFully(maskKey);
+                }
+                byte[] payload = new byte[(int) len];
+                dis.readFully(payload);
+                if (masked) {
+                    for (int i = 0; i < payload.length; i++) {
+                        payload[i] ^= maskKey[i & 3];
+                    }
+                }
+
+                if (opcode == 0x08) { // Close
+                    break;
+                } else if (opcode == 0x09) { // Ping -> Pong
+                    client.enqueueRaw(0x0A, payload, true);
+                } else if (opcode == 0x01) { // Text
+                    String text = new String(payload, StandardCharsets.UTF_8);
+                    handler.onTextMessage(client, text);
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            clients.remove(client);
+            client.close();
+            System.out.println("[tesdeck] WebSocket client disconnected (total=" + clients.size() + ")");
+        }
+    }
+
+    private void serveStatic(OutputStream out, String reqPath) throws IOException {
+        if (webRoot == null || !webRoot.isDirectory()) {
+            byte[] fallback = ("<!doctype html><html><body><h2>tesdeck server running</h2>"
+                    + "<p>WebSocket endpoint: <code>/ws</code> | Info: <a href='/api/info'>/api/info</a></p>"
+                    + "</body></html>").getBytes(StandardCharsets.UTF_8);
+            sendHttp(out, 200, "OK", "text/html; charset=utf-8", fallback);
+            return;
+        }
+        String clean = reqPath.equals("/") ? "/index.html" : reqPath;
+        if (clean.contains("..")) {
+            sendHttp(out, 403, "Forbidden", "text/plain", "Forbidden".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        File target = new File(webRoot, clean.startsWith("/") ? clean.substring(1) : clean);
+        if (!target.isFile()) {
+            target = new File(webRoot, "index.html");
+        }
+        if (!target.isFile()) {
+            sendHttp(out, 404, "Not Found", "text/plain", "Not Found".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        byte[] data = readFileBytes(target);
+        sendHttp(out, 200, "OK", guessMimeType(target.getName()), data);
+    }
+
+    private static void sendHttp(OutputStream out, int code, String status, String contentType, byte[] body) throws IOException {
+        String header = "HTTP/1.1 " + code + " " + status + "\r\n"
+                + "Content-Type: " + contentType + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Access-Control-Allow-Origin: *\r\n"
+                + "Access-Control-Allow-Headers: *\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(header.getBytes(StandardCharsets.US_ASCII));
+        if (body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(128);
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') baos.write(b);
+        }
+        if (b == -1 && baos.size() == 0) return null;
+        return baos.toString("UTF-8");
+    }
+
+    private static byte[] readFileBytes(File file) throws IOException {
+        try (FileInputStream fis = new FileInputStream(file)) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream((int) file.length());
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = fis.read(buf)) != -1) {
+                baos.write(buf, 0, n);
+            }
+            return baos.toByteArray();
+        }
+    }
+
+    private static String guessMimeType(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".html")) return "text/html; charset=utf-8";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript; charset=utf-8";
+        if (lower.endsWith(".css")) return "text/css; charset=utf-8";
+        if (lower.endsWith(".wasm")) return "application/wasm";
+        if (lower.endsWith(".json")) return "application/json; charset=utf-8";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        return "application/octet-stream";
+    }
+
+    public static final class WsClient {
+        private static final class Frame {
+            final int opcode;
+            final byte[] payload;
+            final boolean important;
+
+            Frame(int opcode, byte[] payload, boolean important) {
+                this.opcode = opcode;
+                this.payload = payload;
+                this.important = important;
+            }
+        }
+
+        private final Socket socket;
+        private final OutputStream out;
+        private final ArrayBlockingQueue<Frame> queue = new ArrayBlockingQueue<>(48);
+        private final AtomicBoolean open = new AtomicBoolean(true);
+
+        WsClient(Socket socket, OutputStream out) {
+            this.socket = socket;
+            this.out = out;
+        }
+
+        public boolean isOpen() {
+            return open.get();
+        }
+
+        public void enqueueBinary(byte[] payload, boolean important) {
+            enqueueRaw(0x02, payload, important);
+        }
+
+        public void enqueueText(String text) {
+            enqueueRaw(0x01, text.getBytes(StandardCharsets.UTF_8), true);
+        }
+
+        void enqueueRaw(int opcode, byte[] payload, boolean important) {
+            if (!open.get()) return;
+            Frame frame = new Frame(opcode, payload, important);
+            if (queue.offer(frame)) {
+                return;
+            }
+            // Queue full: drop oldest non-important frame to prevent latency buildup
+            if (important) {
+                Frame polled = queue.poll();
+                if (polled != null) {
+                    queue.offer(frame);
+                }
+            }
+        }
+
+        void writeLoop() {
+            try {
+                while (open.get()) {
+                    Frame f = queue.take();
+                    writeWsFrame(f.opcode, f.payload);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                close();
+            }
+        }
+
+        private void writeWsFrame(int opcode, byte[] payload) throws IOException {
+            int len = payload.length;
+            out.write(0x80 | (opcode & 0x0F));
+            if (len <= 125) {
+                out.write(len);
+            } else if (len <= 65535) {
+                out.write(126);
+                out.write((len >>> 8) & 0xFF);
+                out.write(len & 0xFF);
+            } else {
+                out.write(127);
+                for (int i = 7; i >= 0; i--) {
+                    out.write((int) (((long) len >>> (8 * i)) & 0xFF));
+                }
+            }
+            out.write(payload);
+            out.flush();
+        }
+
+        public void close() {
+            if (open.compareAndSet(true, false)) {
+                queue.clear();
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
+    }
+}
