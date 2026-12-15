@@ -1,12 +1,20 @@
 package com.tesdeck.server;
 
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.os.IBinder;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
@@ -14,20 +22,34 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
- * Injects multi-touch, scroll, and key events directly into a target displayId
- * via InputManagerGlobal + InputEvent.setDisplayId (Android 14-17 compatible).
+ * Injects multi-touch, scroll, keyboard (ASCII + Unicode/Korean via clipboard paste),
+ * app launch, app icon rendering, and recent-apps discovery for a target displayId
+ * (Android 14-17 compatible).
  */
 public final class InputController {
     private static final int INJECT_INPUT_EVENT_MODE_ASYNC = 0;
+    private static final int ICON_SIZE_PX = 96;
+    private static final int MAX_RECENTS = 16;
+
+    private static final Pattern ACTIVITY_RECORD_PKG =
+            Pattern.compile("ActivityRecord\\{[^}]+\\s+u\\d+\\s+([a-zA-Z0-9._]+)/[^\\s}]+");
 
     private static final class PointerState {
         final int pointerId;
@@ -46,8 +68,13 @@ public final class InputController {
     private final Object inputManagerGlobal;
     private final Method injectInputEventMethod;
     private final Method setDisplayIdMethod;
+    private final KeyCharacterMap virtualKcm;
 
     private final Map<Integer, PointerState> pointers = new LinkedHashMap<>();
+    private final Map<String, byte[]> iconCache = new ConcurrentHashMap<>();
+    private final Map<String, String> labelCache = new ConcurrentHashMap<>();
+    private final Object iconRenderLock = new Object();
+    private final Deque<String> recentPackages = new ArrayDeque<>();
     private long downTimeMs = 0L;
 
     public InputController() {
@@ -58,6 +85,7 @@ public final class InputController {
             this.injectInputEventMethod =
                     imgClass.getDeclaredMethod("injectInputEvent", InputEvent.class, int.class);
             this.setDisplayIdMethod = InputEvent.class.getMethod("setDisplayId", int.class);
+            this.virtualKcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
         } catch (Throwable t) {
             throw new RuntimeException("Failed to initialize InputController reflection", t);
         }
@@ -163,13 +191,191 @@ public final class InputController {
     }
 
     public void injectKey(int displayId, int keyCode) {
+        injectKey(displayId, keyCode, 0);
+    }
+
+    public void injectKey(int displayId, int keyCode, int metaState) {
         long now = SystemClock.uptimeMillis();
-        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0,
-                -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
-        KeyEvent up = new KeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0, 0,
-                -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+        KeyEvent up = new KeyEvent(now, now + 20, KeyEvent.ACTION_UP, keyCode, 0, metaState,
+                KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
         inject(down, displayId);
         inject(up, displayId);
+    }
+
+    public void wakeDisplay(int displayId) {
+        if (displayId <= 0) return;
+        injectKey(displayId, KeyEvent.KEYCODE_WAKEUP);
+    }
+
+    /**
+     * Injects arbitrary text (ASCII, Korean/Hangul, Unicode) into the focused input field
+     * on the given displayId.
+     * - Pure printable ASCII uses KeyCharacterMap key events (works even when Display 0 is locked).
+     * - Unicode / Korean sets the Android clipboard and injects KEYCODE_PASTE.
+     *   Returns "device_locked" if Android Keyguard blocks clipboard writes while Display 0 is locked.
+     */
+    public String injectText(int displayId, String text, boolean submit) {
+        if (text == null || text.isEmpty()) {
+            if (submit) {
+                injectKey(displayId, KeyEvent.KEYCODE_ENTER);
+            }
+            return "ok";
+        }
+
+        String status = "ok";
+        boolean ok = false;
+        if (isPrintableAscii(text)) {
+            ok = injectAsciiViaKeyMap(displayId, text);
+        }
+        if (!ok) {
+            if (isDeviceLocked()) {
+                status = "device_locked";
+            } else {
+                ok = injectUnicodeViaClipboard(displayId, text);
+                status = ok ? "ok" : "clipboard_failed";
+            }
+        }
+
+        if (submit && "ok".equals(status)) {
+            try {
+                Thread.sleep(35);
+            } catch (InterruptedException ignored) {
+            }
+            injectKey(displayId, KeyEvent.KEYCODE_ENTER);
+        }
+        return status;
+    }
+
+    private boolean isDeviceLocked() {
+        try {
+            android.app.KeyguardManager km =
+                    (android.app.KeyguardManager) FakeContext.get().getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isDeviceLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isPrintableAscii(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c > 0x7E) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean injectAsciiViaKeyMap(int displayId, String text) {
+        if (virtualKcm == null) return false;
+        KeyEvent[] events = virtualKcm.getEvents(text.toCharArray());
+        if (events == null || events.length == 0) {
+            return false;
+        }
+        for (KeyEvent ev : events) {
+            inject(ev, displayId);
+        }
+        return true;
+    }
+
+    private boolean injectUnicodeViaClipboard(int displayId, String text) {
+        boolean clipSet = setClipboardText(text);
+        if (!clipSet) {
+            return false;
+        }
+        try {
+            Thread.sleep(40);
+        } catch (InterruptedException ignored) {
+        }
+        injectKey(displayId, KeyEvent.KEYCODE_PASTE);
+        return true;
+    }
+
+    private boolean setClipboardText(String text) {
+        ClipData clip = ClipData.newPlainText("tesdeck", text);
+
+        // Path 1: Direct IClipboard service reflection (reliable from shell UID 2000 on Android 12-17)
+        try {
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            Method getService = smClass.getDeclaredMethod("getService", String.class);
+            IBinder binder = (IBinder) getService.invoke(null, "clipboard");
+            if (binder != null) {
+                Class<?> stubClass = Class.forName("android.content.IClipboard$Stub");
+                Method asInterface = stubClass.getDeclaredMethod("asInterface", IBinder.class);
+                Object clipboard = asInterface.invoke(null, binder);
+                if (invokeSetPrimaryClip(clipboard, clip)) {
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] IClipboard reflection path failed: " + t.getMessage());
+        }
+
+        // Path 2: Standard ClipboardManager via FakeContext
+        try {
+            ClipboardManager cm = (ClipboardManager) FakeContext.get().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(clip);
+                return true;
+            }
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] ClipboardManager fallback failed: " + t.getMessage());
+        }
+
+        return false;
+    }
+
+    private static boolean invokeSetPrimaryClip(Object clipboard, ClipData clip) {
+        if (clipboard == null) return false;
+        for (Method m : clipboard.getClass().getMethods()) {
+            if (!"setPrimaryClip".equals(m.getName())) continue;
+            Class<?>[] params = m.getParameterTypes();
+            try {
+                // Android 15-17: (ClipData, String callingPackage, String attributionTag, int userId, int deviceId)
+                if (params.length == 5
+                        && params[0] == ClipData.class
+                        && params[1] == String.class
+                        && params[2] == String.class
+                        && params[3] == int.class
+                        && params[4] == int.class) {
+                    m.invoke(clipboard, clip, FakeContext.SHELL_PACKAGE, null, 0, 0);
+                    return true;
+                }
+                // Android 13-14: (ClipData, String callingPackage, String attributionTag, int userId, int deviceId, boolean)
+                if (params.length == 6
+                        && params[0] == ClipData.class
+                        && params[1] == String.class
+                        && params[2] == String.class
+                        && params[3] == int.class
+                        && params[4] == int.class
+                        && params[5] == boolean.class) {
+                    m.invoke(clipboard, clip, FakeContext.SHELL_PACKAGE, null, 0, 0, false);
+                    return true;
+                }
+                // Android 12-13: (ClipData, String callingPackage, String attributionTag, int userId)
+                if (params.length == 4
+                        && params[0] == ClipData.class
+                        && params[1] == String.class
+                        && params[2] == String.class
+                        && params[3] == int.class) {
+                    m.invoke(clipboard, clip, FakeContext.SHELL_PACKAGE, null, 0);
+                    return true;
+                }
+                // Android 10-11: (ClipData, String callingPackage, int userId)
+                if (params.length == 3
+                        && params[0] == ClipData.class
+                        && params[1] == String.class
+                        && params[2] == int.class) {
+                    m.invoke(clipboard, clip, FakeContext.SHELL_PACKAGE, 0);
+                    return true;
+                }
+            } catch (Throwable t) {
+                System.err.println("[tesdeck] setPrimaryClip overload(" + params.length + ") error: " + t.getMessage());
+            }
+        }
+        return false;
     }
 
     /**
@@ -219,7 +425,6 @@ public final class InputController {
                 String pkg = ri.activityInfo.packageName;
                 String cls = ri.activityInfo.name;
                 String comp = pkg + "/" + cls;
-                // Skip cover/subscreen SystemUI activities; prefer real launcher package
                 if (!"com.android.systemui".equals(pkg)) {
                     return comp;
                 }
@@ -230,7 +435,6 @@ public final class InputController {
             if (fallback != null) {
                 return fallback;
             }
-            // Fallback to default HOME launcher if no SECONDARY_HOME exists
             Intent home = new Intent(Intent.ACTION_MAIN);
             home.addCategory(Intent.CATEGORY_HOME);
             ResolveInfo ri = pm.resolveActivity(home, 0);
@@ -274,10 +478,183 @@ public final class InputController {
                 }
             }
             int rc = proc.waitFor();
+            if (rc == 0) {
+                recordRecentPackage(packageName);
+            }
             return rc == 0;
         } catch (Throwable t) {
             System.err.println("[tesdeck] launchApp error: " + t.getMessage());
             return false;
+        }
+    }
+
+    public boolean forceStopApp(String packageName) {
+        if (packageName == null || packageName.isEmpty() || !packageName.matches("[a-zA-Z0-9._]+")) {
+            return false;
+        }
+        try {
+            Process proc = new ProcessBuilder("/system/bin/am", "force-stop", packageName)
+                    .redirectErrorStream(true)
+                    .start();
+            int rc = proc.waitFor();
+            synchronized (recentPackages) {
+                recentPackages.remove(packageName);
+            }
+            return rc == 0;
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] forceStopApp error: " + t.getMessage());
+            return false;
+        }
+    }
+
+    private void recordRecentPackage(String pkg) {
+        if (isLauncherOrSystemUi(pkg)) return;
+        synchronized (recentPackages) {
+            recentPackages.remove(pkg);
+            recentPackages.addFirst(pkg);
+            while (recentPackages.size() > MAX_RECENTS) {
+                recentPackages.removeLast();
+            }
+        }
+    }
+
+    private static boolean isLauncherOrSystemUi(String pkg) {
+        return pkg == null
+                || "com.android.systemui".equals(pkg)
+                || "com.sec.android.app.launcher".equals(pkg)
+                || "com.google.android.apps.nexuslauncher".equals(pkg)
+                || "com.android.launcher3".equals(pkg);
+    }
+
+    /**
+     * Discovers currently running apps on the given VirtualDisplay (via dumpsys activity activities)
+     * merged with MRU launched apps, returning label + package + active flag.
+     */
+    public JSONArray listRecentApps(int displayId) {
+        JSONArray result = new JSONArray();
+        Set<String> activeOnDisplay = queryActivePackagesOnDisplay(displayId);
+        Set<String> ordered = new LinkedHashSet<>(activeOnDisplay);
+        synchronized (recentPackages) {
+            ordered.addAll(recentPackages);
+        }
+
+        for (String pkg : ordered) {
+            if (isLauncherOrSystemUi(pkg)) continue;
+            try {
+                JSONObject item = new JSONObject();
+                item.put("package", pkg);
+                item.put("label", getAppLabel(pkg));
+                item.put("active", activeOnDisplay.contains(pkg));
+                result.put(item);
+            } catch (Throwable ignored) {
+            }
+        }
+        return result;
+    }
+
+    private Set<String> queryActivePackagesOnDisplay(int displayId) {
+        Set<String> pkgs = new LinkedHashSet<>();
+        try {
+            Process proc = new ProcessBuilder("/system/bin/dumpsys", "activity", "activities")
+                    .redirectErrorStream(true)
+                    .start();
+            String displayHeader = "Display #" + displayId + " ";
+            boolean inTargetDisplay = false;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    String trimmed = line.trim();
+                    if (trimmed.startsWith("Display #")) {
+                        inTargetDisplay = trimmed.startsWith(displayHeader);
+                        continue;
+                    }
+                    if (!inTargetDisplay) continue;
+                    if (trimmed.startsWith("ResumedActivity:") || trimmed.startsWith("mResumedActivity:")) {
+                        break;
+                    }
+                    Matcher m = ACTIVITY_RECORD_PKG.matcher(line);
+                    if (m.find()) {
+                        String pkg = m.group(1);
+                        if (!isLauncherOrSystemUi(pkg)) {
+                            pkgs.add(pkg);
+                            recordRecentPackage(pkg);
+                        }
+                    }
+                }
+            }
+            proc.waitFor();
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] queryActivePackagesOnDisplay error: " + t.getMessage());
+        }
+        return pkgs;
+    }
+
+    public String getAppLabel(String packageName) {
+        String cached = labelCache.get(packageName);
+        if (cached != null) return cached;
+        try {
+            PackageManager pm = FakeContext.get().getPackageManager();
+            ApplicationInfo ai = pm.getApplicationInfo(packageName, 0);
+            CharSequence cs = pm.getApplicationLabel(ai);
+            String label = cs != null ? cs.toString() : packageName;
+            labelCache.put(packageName, label);
+            return label;
+        } catch (Throwable ignored) {
+            return packageName;
+        }
+    }
+
+    /**
+     * Renders an installed app's static launcher icon to a cached 96x96 PNG.
+     * Loads directly from ApplicationInfo resources first to avoid OEM dynamic LiveIconLoader
+     * hooks (e.g., Samsung Clock/Calendar) that call system Settings providers under app_process.
+     */
+    public byte[] getAppIconPng(String packageName) {
+        if (packageName == null || !packageName.matches("[a-zA-Z0-9._]+")) {
+            return null;
+        }
+        byte[] cached = iconCache.get(packageName);
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (iconRenderLock) {
+            cached = iconCache.get(packageName);
+            if (cached != null) {
+                return cached;
+            }
+            try {
+                PackageManager pm = FakeContext.get().getPackageManager();
+                ApplicationInfo ai = pm.getApplicationInfo(packageName, 0);
+                Drawable drawable = null;
+                if (ai.icon != 0) {
+                    try {
+                        android.content.res.Resources res = pm.getResourcesForApplication(ai);
+                        drawable = res.getDrawableForDensity(
+                                ai.icon, android.util.DisplayMetrics.DENSITY_XXHIGH, null
+                        );
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (drawable == null) {
+                    drawable = ai.loadUnbadgedIcon(pm);
+                }
+                if (drawable == null) {
+                    return null;
+                }
+                Bitmap bmp = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888);
+                Canvas canvas = new Canvas(bmp);
+                drawable.setBounds(0, 0, ICON_SIZE_PX, ICON_SIZE_PX);
+                drawable.draw(canvas);
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+                bmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
+                bmp.recycle();
+                byte[] png = baos.toByteArray();
+                iconCache.put(packageName, png);
+                return png;
+            } catch (Throwable t) {
+                System.err.println("[tesdeck] getAppIconPng(" + packageName + ") error: " + t.getMessage());
+                return null;
+            }
         }
     }
 
@@ -306,12 +683,18 @@ public final class InputController {
                 CharSequence label = ri.loadLabel(pm);
                 return label != null ? label.toString().toLowerCase() : ri.activityInfo.packageName;
             }));
+            Set<String> seen = new LinkedHashSet<>();
             for (ResolveInfo ri : infos) {
                 if (ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                if (!seen.add(pkg)) continue;
+                CharSequence labelCs = ri.loadLabel(pm);
+                String label = labelCs != null ? labelCs.toString() : pkg;
+                labelCache.put(pkg, label);
+
                 JSONObject item = new JSONObject();
-                CharSequence label = ri.loadLabel(pm);
-                item.put("package", ri.activityInfo.packageName);
-                item.put("label", label != null ? label.toString() : ri.activityInfo.packageName);
+                item.put("package", pkg);
+                item.put("label", label);
                 result.put(item);
             }
         } catch (Throwable t) {

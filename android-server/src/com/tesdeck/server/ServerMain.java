@@ -10,6 +10,8 @@ import java.io.File;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Entrypoint for the tesdeck Android VirtualDisplay streaming daemon.
@@ -35,7 +37,9 @@ public final class ServerMain implements WebServer.ControlHandler {
     private final VideoEncoder encoder;
     private WebServer webServer;
     private final ExecutorService controlExecutor = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService keepAwakeExecutor = Executors.newSingleThreadScheduledExecutor();
     private final Object pipelineLock = new Object();
+    private volatile long lastWakeMs = 0L;
 
     private ServerMain() {
         FakeContext.get();
@@ -114,6 +118,16 @@ public final class ServerMain implements WebServer.ControlHandler {
         webServer = new WebServer(port, webDir, this);
         webServer.start();
 
+        // Keep VirtualDisplay awake independently while a client is connected
+        keepAwakeExecutor.scheduleAtFixedRate(() -> {
+            try {
+                if (!mirrorMode && webServer != null && webServer.getClientCount() > 0) {
+                    ensureDisplayAwake(true);
+                }
+            } catch (Throwable ignored) {
+            }
+        }, 15, 15, TimeUnit.SECONDS);
+
         if (!mirrorMode) {
             controlExecutor.submit(() -> {
                 try {
@@ -151,6 +165,19 @@ public final class ServerMain implements WebServer.ControlHandler {
 
             Surface surface = encoder.start(this.width, this.height, this.fps, this.bitrate);
             displayController.create(this.width, this.height, this.dpi, this.fps, this.mirrorMode, this.showSystemDecorations, surface);
+            if (!this.mirrorMode) {
+                inputController.wakeDisplay(displayController.getDisplayId());
+                lastWakeMs = System.currentTimeMillis();
+            }
+        }
+    }
+
+    private void ensureDisplayAwake(boolean force) {
+        if (mirrorMode) return;
+        long now = System.currentTimeMillis();
+        if (force || now - lastWakeMs > 10_000L) {
+            lastWakeMs = now;
+            inputController.wakeDisplay(displayController.getDisplayId());
         }
     }
 
@@ -179,11 +206,13 @@ public final class ServerMain implements WebServer.ControlHandler {
             encoder.stop();
         }
         controlExecutor.shutdownNow();
+        keepAwakeExecutor.shutdownNow();
     }
 
     @Override
     public void onClientConnected(WebServer.WsClient client) {
         try {
+            ensureDisplayAwake(true);
             JSONObject hello = new JSONObject();
             hello.put("type", "info");
             hello.put("data", getServerInfo());
@@ -217,6 +246,7 @@ public final class ServerMain implements WebServer.ControlHandler {
     @Override
     public void onTextMessage(WebServer.WsClient client, String text) {
         try {
+            ensureDisplayAwake(false);
             JSONObject msg = new JSONObject(text);
             String type = msg.optString("type", "");
             switch (type) {
@@ -248,17 +278,35 @@ public final class ServerMain implements WebServer.ControlHandler {
                 }
                 case "key": {
                     int code = msg.optInt("code", 0);
+                    int meta = msg.optInt("meta", 0);
                     if (code == android.view.KeyEvent.KEYCODE_HOME && !displayController.isMirrorMode()) {
                         controlExecutor.submit(() -> {
                             boolean ok = inputController.launchSecondaryHome(displayController.getDisplayId());
                             if (!ok) {
-                                inputController.injectKey(displayController.getDisplayId(), code);
+                                inputController.injectKey(displayController.getDisplayId(), code, meta);
                             }
                             encoder.requestSyncFrame();
                         });
                     } else if (code > 0) {
-                        inputController.injectKey(displayController.getDisplayId(), code);
+                        inputController.injectKey(displayController.getDisplayId(), code, meta);
                     }
+                    break;
+                }
+                case "text": {
+                    String value = msg.optString("text", "");
+                    boolean submit = msg.optBoolean("submit", false);
+                    controlExecutor.submit(() -> {
+                        String status = inputController.injectText(displayController.getDisplayId(), value, submit);
+                        encoder.requestSyncFrame();
+                        try {
+                            JSONObject res = new JSONObject();
+                            res.put("type", "text_result");
+                            res.put("ok", "ok".equals(status));
+                            res.put("status", status);
+                            client.enqueueText(res.toString());
+                        } catch (Throwable ignored) {
+                        }
+                    });
                     break;
                 }
                 case "keyframe": {
@@ -299,6 +347,35 @@ public final class ServerMain implements WebServer.ControlHandler {
                             client.enqueueText(res.toString());
                         } catch (Throwable ignored) {
                         }
+                    });
+                    break;
+                }
+                case "list_recents": {
+                    controlExecutor.submit(() -> {
+                        try {
+                            JSONArray recents = inputController.listRecentApps(displayController.getDisplayId());
+                            JSONObject res = new JSONObject();
+                            res.put("type", "recents");
+                            res.put("apps", recents);
+                            client.enqueueText(res.toString());
+                        } catch (Throwable ignored) {
+                        }
+                    });
+                    break;
+                }
+                case "close_app": {
+                    String pkg = msg.optString("package", "");
+                    controlExecutor.submit(() -> {
+                        inputController.forceStopApp(pkg);
+                        try {
+                            JSONArray recents = inputController.listRecentApps(displayController.getDisplayId());
+                            JSONObject res = new JSONObject();
+                            res.put("type", "recents");
+                            res.put("apps", recents);
+                            client.enqueueText(res.toString());
+                        } catch (Throwable ignored) {
+                        }
+                        encoder.requestSyncFrame();
                     });
                     break;
                 }
@@ -374,5 +451,10 @@ public final class ServerMain implements WebServer.ControlHandler {
         } catch (Throwable ignored) {
         }
         return obj;
+    }
+
+    @Override
+    public byte[] getAppIconPng(String packageName) {
+        return inputController.getAppIconPng(packageName);
     }
 }

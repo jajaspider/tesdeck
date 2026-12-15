@@ -31,6 +31,10 @@ export interface LaunchableApp {
   label: string;
 }
 
+export interface RecentApp extends LaunchableApp {
+  active: boolean;
+}
+
 export function parseVideoPacket(buffer: ArrayBuffer): VideoPacket | null {
   if (buffer.byteLength <= 13) return null;
   const view = new DataView(buffer);

@@ -1,6 +1,6 @@
 import './styles.css';
 import { DecoderPreference, HybridH264Decoder } from './decoder';
-import { LaunchableApp, ServerInfo, parseVideoPacket } from './protocol';
+import { LaunchableApp, RecentApp, ServerInfo, parseVideoPacket } from './protocol';
 
 const PRIORITY_PACKAGES = [
   { pkg: 'com.skt.tmap.ku', label: 'TMAP' },
@@ -11,6 +11,24 @@ const PRIORITY_PACKAGES = [
   { pkg: 'com.android.chrome', label: 'Chrome' },
   { pkg: 'com.android.settings', label: '설정' },
 ];
+
+// Android KeyEvent keycodes for direct PC keyboard forwarding
+const SPECIAL_KEY_MAP: Record<string, number> = {
+  Backspace: 67,
+  Enter: 66,
+  Tab: 61,
+  Delete: 112,
+  ArrowUp: 19,
+  ArrowDown: 20,
+  ArrowLeft: 21,
+  ArrowRight: 22,
+  Home: 122,
+  End: 123,
+  PageUp: 92,
+  PageDown: 93,
+};
+
+const META_CTRL_ON = 0x1000 | 0x2000;
 
 const canvasHost = document.getElementById('canvas-host') as HTMLDivElement;
 const overlayStatus = document.getElementById('overlay-status') as HTMLDivElement;
@@ -25,9 +43,24 @@ const hudRtt = document.getElementById('hud-rtt') as HTMLSpanElement;
 
 const dock = document.getElementById('dock') as HTMLElement;
 const btnDockToggle = document.getElementById('btn-dock-toggle') as HTMLButtonElement;
+const btnRecents = document.getElementById('btn-recents') as HTMLButtonElement;
 const btnApps = document.getElementById('btn-apps') as HTMLButtonElement;
+const btnKeyboard = document.getElementById('btn-keyboard') as HTMLButtonElement;
 const btnSettings = document.getElementById('btn-settings') as HTMLButtonElement;
 const btnFullscreen = document.getElementById('btn-fullscreen') as HTMLButtonElement;
+
+const keyboardBar = document.getElementById('keyboard-bar') as HTMLDivElement;
+const kbInput = document.getElementById('kb-input') as HTMLInputElement;
+const kbSend = document.getElementById('kb-send') as HTMLButtonElement;
+const kbSubmit = document.getElementById('kb-submit') as HTMLButtonElement;
+const kbBackspace = document.getElementById('kb-backspace') as HTMLButtonElement;
+const kbEnter = document.getElementById('kb-enter') as HTMLButtonElement;
+const kbClose = document.getElementById('kb-close') as HTMLButtonElement;
+
+const panelRecents = document.getElementById('panel-recents') as HTMLDivElement;
+const recentsListEl = document.getElementById('recents-list') as HTMLDivElement;
+const recentsEmptyEl = document.getElementById('recents-empty') as HTMLDivElement;
+const btnRecentsRefresh = document.getElementById('btn-recents-refresh') as HTMLButtonElement;
 
 const panelApps = document.getElementById('panel-apps') as HTMLDivElement;
 const panelSettings = document.getElementById('panel-settings') as HTMLDivElement;
@@ -46,6 +79,7 @@ const btnMatchViewport = document.getElementById('btn-match-viewport') as HTMLBu
 let ws: WebSocket | null = null;
 let serverInfo: ServerInfo | null = null;
 let appsCache: LaunchableApp[] = [];
+let recentsCache: RecentApp[] = [];
 let reconnectTimer: number | null = null;
 let renderedFrames = 0;
 let receivedBytes = 0;
@@ -56,6 +90,24 @@ function sendJson(obj: Record<string, unknown>): void {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
   }
+}
+
+function getApiBase(): string {
+  const params = new URLSearchParams(window.location.search);
+  const wsOverride = params.get('ws');
+  if (wsOverride) {
+    try {
+      const u = new URL(wsOverride);
+      return `${u.protocol === 'wss:' ? 'https:' : 'http:'}//${u.host}`;
+    } catch {
+      // fall through
+    }
+  }
+  return '';
+}
+
+function getIconUrl(pkg: string): string {
+  return `${getApiBase()}/api/icon?pkg=${encodeURIComponent(pkg)}`;
 }
 
 const decoder = new HybridH264Decoder(canvasHost, {
@@ -112,6 +164,7 @@ function connect(): void {
     statusText.textContent = '스트림 대기 중...';
     sendJson({ type: 'keyframe' });
     sendJson({ type: 'list_apps' });
+    sendJson({ type: 'list_recents' });
   };
 
   socket.onmessage = (event) => {
@@ -134,9 +187,18 @@ function connect(): void {
       } else if (msg.type === 'apps' && Array.isArray(msg.apps)) {
         appsCache = msg.apps as LaunchableApp[];
         renderApps();
+      } else if (msg.type === 'recents' && Array.isArray(msg.apps)) {
+        recentsCache = msg.apps as RecentApp[];
+        renderRecents();
       } else if (msg.type === 'pong' && typeof msg.ts === 'number') {
         const rtt = Math.max(0, Math.round(performance.now() - msg.ts));
         hudRtt.textContent = `${rtt} ms`;
+      } else if (msg.type === 'text_result' && msg.ok === false) {
+        if (msg.status === 'device_locked') {
+          showToast('폰이 잠금 상태라 한글 클립보드 입력이 제한됩니다. 폰 잠금을 해제하거나 영문/숫자를 입력해 주세요.');
+        } else {
+          showToast('텍스트 입력에 실패했습니다. 입력창을 먼저 터치해 포커스를 맞춰 주세요.');
+        }
       }
     } catch {
       // ignore malformed JSON
@@ -214,8 +276,57 @@ function bindCanvasInput(canvas: HTMLCanvasElement): void {
 }
 
 function closeAllPanels(): void {
+  panelRecents.classList.add('hidden');
   panelApps.classList.add('hidden');
   panelSettings.classList.add('hidden');
+}
+
+function renderRecents(): void {
+  recentsListEl.innerHTML = '';
+  if (recentsCache.length === 0) {
+    recentsEmptyEl.classList.remove('hidden');
+    return;
+  }
+  recentsEmptyEl.classList.add('hidden');
+
+  for (const app of recentsCache) {
+    const card = document.createElement('div');
+    card.className = app.active ? 'recent-card active' : 'recent-card';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'recent-close';
+    closeBtn.textContent = '✕';
+    closeBtn.title = '앱 종료';
+    closeBtn.onclick = (e) => {
+      e.stopPropagation();
+      sendJson({ type: 'close_app', package: app.package });
+    };
+
+    const img = document.createElement('img');
+    img.className = 'recent-icon';
+    img.src = getIconUrl(app.package);
+    img.alt = app.label;
+    img.loading = 'lazy';
+
+    const label = document.createElement('div');
+    label.className = 'recent-label';
+    label.textContent = app.label;
+
+    const status = document.createElement('div');
+    status.className = 'recent-status';
+    status.textContent = app.active ? '● 실행 중' : '최근 실행';
+
+    card.appendChild(closeBtn);
+    card.appendChild(img);
+    card.appendChild(label);
+    card.appendChild(status);
+
+    card.onclick = () => {
+      sendJson({ type: 'launch', package: app.package });
+      closeAllPanels();
+    };
+    recentsListEl.appendChild(card);
+  }
 }
 
 function renderApps(): void {
@@ -225,7 +336,17 @@ function renderApps(): void {
     if (!installedSet.has(qp.pkg)) continue;
     const chip = document.createElement('button');
     chip.className = 'quick-chip';
-    chip.textContent = qp.label;
+
+    const img = document.createElement('img');
+    img.src = getIconUrl(qp.pkg);
+    img.alt = qp.label;
+    img.loading = 'lazy';
+
+    const span = document.createElement('span');
+    span.textContent = qp.label;
+
+    chip.appendChild(img);
+    chip.appendChild(span);
     chip.onclick = () => {
       sendJson({ type: 'launch', package: qp.pkg });
       closeAllPanels();
@@ -242,15 +363,55 @@ function renderApps(): void {
   for (const app of filtered) {
     const btn = document.createElement('button');
     btn.className = 'app-item';
-    btn.innerHTML = `<div class="name"></div><div class="pkg"></div>`;
-    (btn.querySelector('.name') as HTMLDivElement).textContent = app.label;
-    (btn.querySelector('.pkg') as HTMLDivElement).textContent = app.package;
+
+    const img = document.createElement('img');
+    img.className = 'app-icon';
+    img.src = getIconUrl(app.package);
+    img.alt = app.label;
+    img.loading = 'lazy';
+
+    const meta = document.createElement('div');
+    meta.className = 'app-meta';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'name';
+    nameEl.textContent = app.label;
+    const pkgEl = document.createElement('div');
+    pkgEl.className = 'pkg';
+    pkgEl.textContent = app.package;
+
+    meta.appendChild(nameEl);
+    meta.appendChild(pkgEl);
+    btn.appendChild(img);
+    btn.appendChild(meta);
+
     btn.onclick = () => {
       sendJson({ type: 'launch', package: app.package });
       closeAllPanels();
     };
     appListEl.appendChild(btn);
   }
+}
+
+let toastTimer: number | null = null;
+function showToast(message: string): void {
+  let el = document.getElementById('toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  el.classList.add('visible');
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el?.classList.remove('visible'), 3600);
+}
+
+function submitKeyboardInput(submitEnter: boolean): void {
+  const text = kbInput.value;
+  if (!text && !submitEnter) return;
+  sendJson({ type: 'text', text, submit: submitEnter });
+  kbInput.value = '';
+  kbInput.focus();
 }
 
 // Dock controls
@@ -265,6 +426,23 @@ document.querySelectorAll<HTMLButtonElement>('[data-key]').forEach((btn) => {
   });
 });
 
+btnRecents.addEventListener('click', () => {
+  if (serverInfo && (serverInfo.mirror || serverInfo.decor)) {
+    sendJson({ type: 'key', code: 187 });
+    return;
+  }
+  const opening = panelRecents.classList.contains('hidden');
+  closeAllPanels();
+  if (opening) {
+    panelRecents.classList.remove('hidden');
+    sendJson({ type: 'list_recents' });
+  }
+});
+
+btnRecentsRefresh.addEventListener('click', () => {
+  sendJson({ type: 'list_recents' });
+});
+
 btnApps.addEventListener('click', () => {
   const opening = panelApps.classList.contains('hidden');
   closeAllPanels();
@@ -272,6 +450,31 @@ btnApps.addEventListener('click', () => {
     panelApps.classList.remove('hidden');
     if (appsCache.length === 0) sendJson({ type: 'list_apps' });
     appSearch.focus();
+  }
+});
+
+btnKeyboard.addEventListener('click', () => {
+  const opening = keyboardBar.classList.contains('hidden');
+  if (opening) {
+    keyboardBar.classList.remove('hidden');
+    kbInput.focus();
+  } else {
+    keyboardBar.classList.add('hidden');
+  }
+});
+
+kbSend.addEventListener('click', () => submitKeyboardInput(false));
+kbSubmit.addEventListener('click', () => submitKeyboardInput(true));
+kbBackspace.addEventListener('click', () => sendJson({ type: 'key', code: 67 }));
+kbEnter.addEventListener('click', () => sendJson({ type: 'key', code: 66 }));
+kbClose.addEventListener('click', () => keyboardBar.classList.add('hidden'));
+
+kbInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    submitKeyboardInput(true);
+  } else if (e.key === 'Escape') {
+    keyboardBar.classList.add('hidden');
   }
 });
 
@@ -345,14 +548,58 @@ btnKeyframe.addEventListener('click', () => {
 
 btnRetry.addEventListener('click', connect);
 
+// Direct PC keyboard forwarding when no input box is focused
 window.addEventListener('keydown', (e) => {
-  if (document.activeElement === appSearch) return;
+  const active = document.activeElement;
+  if (active === appSearch || active === kbInput) return;
+
   if (e.key === 'Escape') {
-    if (!panelApps.classList.contains('hidden') || !panelSettings.classList.contains('hidden')) {
+    if (
+      !panelApps.classList.contains('hidden') ||
+      !panelRecents.classList.contains('hidden') ||
+      !panelSettings.classList.contains('hidden')
+    ) {
       closeAllPanels();
+    } else if (!keyboardBar.classList.contains('hidden')) {
+      keyboardBar.classList.add('hidden');
     } else {
       sendJson({ type: 'key', code: 4 });
     }
+    return;
+  }
+
+  // Ctrl+A / Ctrl+C / Ctrl+V shortcuts
+  if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+    const lower = e.key.toLowerCase();
+    if (lower === 'a') {
+      e.preventDefault();
+      sendJson({ type: 'key', code: 29, meta: META_CTRL_ON });
+      return;
+    }
+    if (lower === 'c') {
+      e.preventDefault();
+      sendJson({ type: 'key', code: 31, meta: META_CTRL_ON });
+      return;
+    }
+    if (lower === 'v') {
+      e.preventDefault();
+      sendJson({ type: 'key', code: 279 }); // KEYCODE_PASTE
+      return;
+    }
+    return;
+  }
+
+  const special = SPECIAL_KEY_MAP[e.key];
+  if (special) {
+    e.preventDefault();
+    sendJson({ type: 'key', code: special });
+    return;
+  }
+
+  // Printable single ASCII characters -> instant forward
+  if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.length === 1 && e.key.charCodeAt(0) >= 0x20 && e.key.charCodeAt(0) <= 0x7e) {
+    e.preventDefault();
+    sendJson({ type: 'text', text: e.key, submit: false });
   }
 });
 

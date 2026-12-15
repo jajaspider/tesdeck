@@ -18,15 +18,16 @@
         </div>
       </div>
 
-      <!-- Vehicle-friendly floating control dock (1-A: universal non-OEM nav bar) -->
+      <!-- Vehicle-friendly floating control dock -->
       <aside id="dock" aria-label="tesdeck controls">
         <button id="btn-dock-toggle" class="dock-btn" title="컨트롤 바 접기/펼치기">☰</button>
         <div id="dock-items">
           <button class="dock-btn" data-key="4" title="뒤로가기 (Back)">◀</button>
           <button class="dock-btn" data-key="3" title="홈 (Home)">●</button>
-          <button class="dock-btn" data-key="187" title="최근 앱 (Recents)">■</button>
+          <button id="btn-recents" class="dock-btn" title="최근 앱 전환 (Recents)">■</button>
           <div class="dock-sep"></div>
           <button id="btn-apps" class="dock-btn" title="앱 실행기">⊞</button>
+          <button id="btn-keyboard" class="dock-btn" title="키보드 입력 (한글/영문)">⌨</button>
           <button id="btn-settings" class="dock-btn" title="설정 / 화질 / 디코더">⚙</button>
           <button id="btn-fullscreen" class="dock-btn" title="전체화면">⛶</button>
         </div>
@@ -41,7 +42,35 @@
         <span id="hud-rtt">- ms</span>
       </div>
 
-      <!-- App Launcher Drawer -->
+      <!-- Floating Keyboard Input Bar (Korean IME + PC + Tesla onscreen keyboard) -->
+      <div id="keyboard-bar" class="hidden">
+        <input
+          id="kb-input"
+          type="text"
+          autocomplete="off"
+          placeholder="한글 / 영문 입력 후 Enter (목적지 검색 등)..."
+        />
+        <button id="kb-send" class="pill-btn secondary" title="텍스트만 입력">입력</button>
+        <button id="kb-submit" class="pill-btn" title="텍스트 입력 후 Enter">검색 ↵</button>
+        <button id="kb-backspace" class="kb-key-btn" title="백스페이스">⌫</button>
+        <button id="kb-enter" class="kb-key-btn" title="Enter 키">↵</button>
+        <button id="kb-close" class="close-btn" title="닫기">✕</button>
+      </div>
+
+      <!-- Recent Apps Switcher Drawer (with real Android app icons) -->
+      <div id="panel-recents" class="panel hidden">
+        <div class="panel-header">
+          <span>최근 앱 (가상 디스플레이)</span>
+          <div class="header-actions">
+            <button id="btn-recents-refresh" class="icon-mini-btn" title="새로고침">↻</button>
+            <button class="close-btn" data-close="panel-recents">✕</button>
+          </div>
+        </div>
+        <div id="recents-empty" class="empty-state hidden">실행 중인 최근 앱이 없습니다.</div>
+        <div id="recents-list" class="recents-grid"></div>
+      </div>
+
+      <!-- App Launcher Drawer (with real Android app icons) -->
       <div id="panel-apps" class="panel hidden">
         <div class="panel-header">
           <span>앱 실행 (가상 디스플레이)</span>

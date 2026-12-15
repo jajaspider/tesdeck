@@ -38,6 +38,7 @@ public final class WebServer {
         void onClientConnected(WsClient client);
         void onTextMessage(WsClient client, String text);
         JSONObject getServerInfo();
+        byte[] getAppIconPng(String packageName);
     }
 
     private final int port;
@@ -127,6 +128,7 @@ public final class WebServer {
             String rawPath = parts[1];
             int qIdx = rawPath.indexOf('?');
             String path = (qIdx >= 0) ? rawPath.substring(0, qIdx) : rawPath;
+            String query = (qIdx >= 0) ? rawPath.substring(qIdx + 1) : "";
 
             Map<String, String> headers = new HashMap<>();
             String line;
@@ -152,7 +154,19 @@ public final class WebServer {
 
             if ("/api/info".equals(path)) {
                 byte[] body = handler.getServerInfo().toString().getBytes(StandardCharsets.UTF_8);
-                sendHttp(out, 200, "OK", "application/json; charset=utf-8", body);
+                sendHttp(out, 200, "OK", "application/json; charset=utf-8", body, "no-cache");
+                socket.close();
+                return;
+            }
+
+            if ("/api/icon".equals(path)) {
+                String pkg = getQueryParam(query, "pkg");
+                byte[] png = handler.getAppIconPng(pkg);
+                if (png != null && png.length > 0) {
+                    sendHttp(out, 200, "OK", "image/png", png, "public, max-age=86400");
+                } else {
+                    sendHttp(out, 404, "Not Found", "text/plain", new byte[0], "no-cache");
+                }
                 socket.close();
                 return;
             }
@@ -259,18 +273,34 @@ public final class WebServer {
     }
 
     private static void sendHttp(OutputStream out, int code, String status, String contentType, byte[] body) throws IOException {
+        sendHttp(out, code, status, contentType, body, "no-cache");
+    }
+
+    private static void sendHttp(OutputStream out, int code, String status, String contentType, byte[] body, String cacheControl) throws IOException {
         String header = "HTTP/1.1 " + code + " " + status + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + body.length + "\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
                 + "Access-Control-Allow-Headers: *\r\n"
-                + "Cache-Control: no-cache\r\n"
+                + "Cache-Control: " + cacheControl + "\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(header.getBytes(StandardCharsets.US_ASCII));
         if (body.length > 0) {
             out.write(body);
         }
         out.flush();
+    }
+
+    private static String getQueryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return null;
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && key.equals(pair.substring(0, eq))) {
+                return pair.substring(eq + 1);
+            }
+        }
+        return null;
     }
 
     private static String readLine(InputStream in) throws IOException {
