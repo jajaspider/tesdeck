@@ -30,6 +30,8 @@ public final class VideoEncoder {
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private volatile byte[] lastConfigData;
+    private volatile byte[] lastKeyframeData;
+    private volatile long lastKeyframePtsUs;
     private volatile int width;
     private volatile int height;
     private volatile int fps;
@@ -47,6 +49,8 @@ public final class VideoEncoder {
         this.fps = Math.max(5, Math.min(60, fps));
         this.bitrate = Math.max(300_000, Math.min(20_000_000, bitrate));
         this.lastConfigData = null;
+        this.lastKeyframeData = null;
+        this.lastKeyframePtsUs = 0L;
 
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
 
@@ -135,6 +139,10 @@ public final class VideoEncoder {
                             lastConfigData = data;
                             listener.onFrame(PACKET_CONFIG, info.presentationTimeUs, width, height, data);
                         } else {
+                            if (isKey) {
+                                lastKeyframeData = data;
+                                lastKeyframePtsUs = info.presentationTimeUs;
+                            }
                             byte type = isKey ? PACKET_KEYFRAME : PACKET_DELTA;
                             listener.onFrame(type, info.presentationTimeUs, width, height, data);
                         }
@@ -170,6 +178,14 @@ public final class VideoEncoder {
 
     public byte[] getLastConfigData() {
         return lastConfigData;
+    }
+
+    public byte[] getLastKeyframeData() {
+        return lastKeyframeData;
+    }
+
+    public long getLastKeyframePtsUs() {
+        return lastKeyframePtsUs;
     }
 
     public int getWidth() {

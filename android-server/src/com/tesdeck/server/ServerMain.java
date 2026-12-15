@@ -185,16 +185,28 @@ public final class ServerMain implements WebServer.ControlHandler {
             hello.put("data", getServerInfo());
             client.enqueueText(hello.toString());
 
-            byte[] cfg = encoder.getLastConfigData();
-            if (cfg != null) {
-                byte[] wire = VideoEncoder.buildWirePacket(
-                        VideoEncoder.PACKET_CONFIG, 0L, encoder.getWidth(), encoder.getHeight(), cfg
-                );
-                client.enqueueBinary(wire, true);
-            }
+            sendCachedInitialFrames(client);
             encoder.requestSyncFrame();
         } catch (Throwable t) {
             System.err.println("[tesdeck] onClientConnected error: " + t.getMessage());
+        }
+    }
+
+    private void sendCachedInitialFrames(WebServer.WsClient client) {
+        byte[] cfg = encoder.getLastConfigData();
+        if (cfg != null) {
+            byte[] wire = VideoEncoder.buildWirePacket(
+                    VideoEncoder.PACKET_CONFIG, 0L, encoder.getWidth(), encoder.getHeight(), cfg
+            );
+            client.enqueueBinary(wire, true);
+        }
+        byte[] key = encoder.getLastKeyframeData();
+        if (key != null) {
+            byte[] wire = VideoEncoder.buildWirePacket(
+                    VideoEncoder.PACKET_KEYFRAME, encoder.getLastKeyframePtsUs(),
+                    encoder.getWidth(), encoder.getHeight(), key
+            );
+            client.enqueueBinary(wire, true);
         }
     }
 
@@ -238,6 +250,7 @@ public final class ServerMain implements WebServer.ControlHandler {
                     break;
                 }
                 case "keyframe": {
+                    sendCachedInitialFrames(client);
                     encoder.requestSyncFrame();
                     break;
                 }

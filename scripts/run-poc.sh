@@ -32,7 +32,7 @@ echo "[tesdeck] 3/4 Pushing server + web bundle to Android device..."
 cleanup() {
   echo ""
   echo "[tesdeck] Stopping server and cleaning port forward..."
-  "${ADB[@]}" shell "pkill -f com.tesdeck.server.ServerMain 2>/dev/null || true" >/dev/null 2>&1 || true
+  "${ADB[@]}" shell 'pkill -f "[c]om.tesdeck.server.ServerMain" 2>/dev/null || true' >/dev/null 2>&1 || true
   "${ADB[@]}" forward --remove "tcp:$PORT" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
