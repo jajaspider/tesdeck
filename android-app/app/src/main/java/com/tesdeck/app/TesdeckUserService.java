@@ -1,6 +1,7 @@
 package com.tesdeck.app;
 
 import android.content.Context;
+import android.os.Process;
 import android.os.RemoteException;
 
 import androidx.annotation.Keep;
@@ -51,6 +52,7 @@ public final class TesdeckUserService extends ITesdeckService.Stub {
     ) throws RemoteException {
         try {
             stopServer();
+            killStaleEngineProcesses();
 
             TesdeckEngine.Config cfg = new TesdeckEngine.Config();
             cfg.port = port;
@@ -105,6 +107,51 @@ public final class TesdeckUserService extends ITesdeckService.Stub {
             }
         }
         return WebServer.classpathAssetProvider(TesdeckUserService.class.getClassLoader(), "assets/web");
+    }
+
+    /**
+     * Kills any orphaned previous tesdeck_engine Shizuku UserService processes (e.g. left over
+     * after an APK upgrade/reinstall) so port binding and VirtualDisplay ownership start clean.
+     */
+    private void killStaleEngineProcesses() {
+        int myPid = Process.myPid();
+        boolean killedAny = false;
+        File procDir = new File("/proc");
+        File[] entries = procDir.listFiles();
+        if (entries != null) {
+            for (File entry : entries) {
+                String name = entry.getName();
+                int pid;
+                try {
+                    pid = Integer.parseInt(name);
+                } catch (NumberFormatException ignored) {
+                    continue;
+                }
+                if (pid == myPid) continue;
+                File cmdFile = new File(entry, "cmdline");
+                if (!cmdFile.isFile() || !cmdFile.canRead()) continue;
+                try (java.io.FileInputStream fis = new java.io.FileInputStream(cmdFile)) {
+                    byte[] buf = new byte[256];
+                    int n = fis.read(buf);
+                    if (n <= 0) continue;
+                    String cmd = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8)
+                            .replace('\0', ' ')
+                            .trim();
+                    if (cmd.contains("com.tesdeck.app:tesdeck_engine")) {
+                        System.out.println("[tesdeck] Killing stale engine process pid=" + pid);
+                        Process.killProcess(pid);
+                        killedAny = true;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (killedAny) {
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException ignored) {
+            }
+        }
     }
 
     private void closeApkZip() {

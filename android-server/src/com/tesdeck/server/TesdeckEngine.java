@@ -71,19 +71,27 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
     public synchronized void start(Config cfg) throws Exception {
         stop();
 
-        this.port = cfg.port;
-        controlExecutor = Executors.newSingleThreadExecutor();
-        keepAwakeExecutor = Executors.newSingleThreadScheduledExecutor();
+        try {
+            this.port = cfg.port;
+            controlExecutor = Executors.newSingleThreadExecutor();
+            keepAwakeExecutor = Executors.newSingleThreadScheduledExecutor();
 
-        startPipeline(cfg.width, cfg.height, cfg.dpi, cfg.fps, cfg.bitrate, cfg.mirrorMode, cfg.showSystemDecorations);
+            startPipeline(cfg.width, cfg.height, cfg.dpi, cfg.fps, cfg.bitrate, cfg.mirrorMode, cfg.showSystemDecorations);
 
-        WebServer.TlsConfig tlsCfg = null;
-        if (cfg.tlsPkcs12Bytes != null && cfg.tlsPkcs12Bytes.length > 0 && cfg.tlsPort > 0) {
-            tlsCfg = new WebServer.TlsConfig(cfg.tlsPort, cfg.tlsPkcs12Bytes, cfg.tlsPassword);
+            WebServer.TlsConfig tlsCfg = null;
+            if (cfg.tlsPkcs12Bytes != null && cfg.tlsPkcs12Bytes.length > 0 && cfg.tlsPort > 0) {
+                tlsCfg = new WebServer.TlsConfig(cfg.tlsPort, cfg.tlsPkcs12Bytes, cfg.tlsPassword);
+            }
+            webServer = new WebServer(this.port, cfg.assetProvider, this, tlsCfg);
+            webServer.start();
+            running.set(true);
+        } catch (Throwable t) {
+            stop();
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw new RuntimeException(t);
         }
-        webServer = new WebServer(this.port, cfg.assetProvider, this, tlsCfg);
-        webServer.start();
-        running.set(true);
 
         keepAwakeExecutor.scheduleAtFixedRate(() -> {
             try {
@@ -192,6 +200,7 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
     @Override
     public void onClientConnected(WebServer.WsClient client) {
         try {
+            inputController.resetPointers(displayController.getDisplayId());
             ensureDisplayAwake(true);
             JSONObject hello = new JSONObject();
             hello.put("type", "info");

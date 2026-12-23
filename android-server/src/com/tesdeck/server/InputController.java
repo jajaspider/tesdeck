@@ -52,13 +52,15 @@ public final class InputController {
             Pattern.compile("ActivityRecord\\{[^}]+\\s+u\\d+\\s+([a-zA-Z0-9._]+)/[^\\s}]+");
 
     private static final class PointerState {
-        final int pointerId;
+        final int clientId;
+        final int slotId;
         float x;
         float y;
         float pressure;
 
-        PointerState(int pointerId, float x, float y, float pressure) {
-            this.pointerId = pointerId;
+        PointerState(int clientId, int slotId, float x, float y, float pressure) {
+            this.clientId = clientId;
+            this.slotId = slotId;
             this.x = x;
             this.y = y;
             this.pressure = pressure;
@@ -77,6 +79,9 @@ public final class InputController {
     private final Object iconRenderLock = new Object();
     private final Deque<String> recentPackages = new ArrayDeque<>();
     private long downTimeMs = 0L;
+    private long lastTouchUptimeMs = 0L;
+    private static final int MAX_ANDROID_POINTERS = 10;
+    private static final long STALE_POINTER_TIMEOUT_MS = 4000L;
 
     public InputController() {
         try {
@@ -90,6 +95,31 @@ public final class InputController {
         } catch (Throwable t) {
             throw new RuntimeException("Failed to initialize InputController reflection", t);
         }
+    }
+
+    public synchronized void resetPointers(int displayId) {
+        if (pointers.isEmpty()) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        dispatchMotion(displayId, MotionEvent.ACTION_CANCEL, now);
+        pointers.clear();
+        lastTouchUptimeMs = 0L;
+    }
+
+    private int allocateSlotId() {
+        boolean[] used = new boolean[MAX_ANDROID_POINTERS];
+        for (PointerState ps : pointers.values()) {
+            if (ps.slotId >= 0 && ps.slotId < MAX_ANDROID_POINTERS) {
+                used[ps.slotId] = true;
+            }
+        }
+        for (int i = 0; i < MAX_ANDROID_POINTERS; i++) {
+            if (!used[i]) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     public synchronized void handleTouch(
@@ -107,11 +137,24 @@ public final class InputController {
 
         switch (action) {
             case "down": {
+                // Recover cleanly if a previous pointerup was lost (e.g., browser hijack or drop)
+                if (!pointers.isEmpty() && (now - lastTouchUptimeMs > STALE_POINTER_TIMEOUT_MS
+                        || pointers.containsKey(pointerId)
+                        || pointers.size() >= MAX_ANDROID_POINTERS)) {
+                    dispatchMotion(displayId, MotionEvent.ACTION_CANCEL, now);
+                    pointers.clear();
+                }
+                int slotId = allocateSlotId();
+                if (slotId < 0) {
+                    pointers.clear();
+                    slotId = 0;
+                }
                 boolean first = pointers.isEmpty();
                 if (first) {
                     downTimeMs = now;
                 }
-                pointers.put(pointerId, new PointerState(pointerId, x, y, 1.0f));
+                pointers.put(pointerId, new PointerState(pointerId, slotId, x, y, 1.0f));
+                lastTouchUptimeMs = now;
                 int idx = indexOfPointer(pointerId);
                 int motionAction = first
                         ? MotionEvent.ACTION_DOWN
@@ -126,6 +169,7 @@ public final class InputController {
                 }
                 state.x = x;
                 state.y = y;
+                lastTouchUptimeMs = now;
                 dispatchMotion(displayId, MotionEvent.ACTION_MOVE, now);
                 break;
             }
@@ -137,6 +181,7 @@ public final class InputController {
                 state.x = x;
                 state.y = y;
                 state.pressure = 0.0f;
+                lastTouchUptimeMs = now;
                 int idx = indexOfPointer(pointerId);
                 boolean last = pointers.size() == 1;
                 int motionAction = last
@@ -152,6 +197,7 @@ public final class InputController {
                 }
                 dispatchMotion(displayId, MotionEvent.ACTION_CANCEL, now);
                 pointers.clear();
+                lastTouchUptimeMs = 0L;
                 break;
             }
             default:
@@ -813,30 +859,39 @@ public final class InputController {
         if (count == 0) {
             return;
         }
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-        int i = 0;
-        for (PointerState ps : pointers.values()) {
-            props[i] = new MotionEvent.PointerProperties();
-            props[i].id = ps.pointerId;
-            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent ev = null;
+        try {
+            MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+            MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+            int i = 0;
+            for (PointerState ps : pointers.values()) {
+                props[i] = new MotionEvent.PointerProperties();
+                props[i].id = ps.slotId;
+                props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
 
-            coords[i] = new MotionEvent.PointerCoords();
-            coords[i].x = ps.x;
-            coords[i].y = ps.y;
-            coords[i].pressure = ps.pressure;
-            coords[i].size = 1.0f;
-            i++;
+                coords[i] = new MotionEvent.PointerCoords();
+                coords[i].x = ps.x;
+                coords[i].y = ps.y;
+                coords[i].pressure = ps.pressure;
+                coords[i].size = 1.0f;
+                i++;
+            }
+
+            ev = MotionEvent.obtain(
+                    downTimeMs, eventTimeMs, action,
+                    count, props, coords,
+                    0, 0, 1.0f, 1.0f, 0, 0,
+                    InputDevice.SOURCE_TOUCHSCREEN, 0
+            );
+            inject(ev, displayId);
+        } catch (Throwable t) {
+            System.err.println("[tesdeck] dispatchMotion error: " + t.getMessage());
+            pointers.clear();
+        } finally {
+            if (ev != null) {
+                ev.recycle();
+            }
         }
-
-        MotionEvent ev = MotionEvent.obtain(
-                downTimeMs, eventTimeMs, action,
-                count, props, coords,
-                0, 0, 1.0f, 1.0f, 0, 0,
-                InputDevice.SOURCE_TOUCHSCREEN, 0
-        );
-        inject(ev, displayId);
-        ev.recycle();
     }
 
     private void inject(InputEvent event, int displayId) {

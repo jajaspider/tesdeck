@@ -281,34 +281,114 @@ function getNormalizedCoords(canvas: HTMLCanvasElement, clientX: number, clientY
   };
 }
 
+let touchEventsSent = 0;
+
 function bindCanvasInput(canvas: HTMLCanvasElement): void {
+  let lastPointerTouchMs = 0;
+  const activeTouchIds = new Set<number>();
+
+  const sendTouch = (action: 'down' | 'move' | 'up' | 'cancel', id: number, clientX: number, clientY: number) => {
+    const pt = getNormalizedCoords(canvas, clientX, clientY);
+    touchEventsSent++;
+    sendJson({ type: 'touch', action, id, x: pt.x, y: pt.y });
+  };
+
   canvas.addEventListener('pointerdown', (e) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    if (e.pointerType === 'touch') {
+      lastPointerTouchMs = performance.now();
+    }
     e.preventDefault();
     closeAllPanels();
-    canvas.setPointerCapture(e.pointerId);
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Some embedded touch browsers (e.g. Tesla Chromium) throw NotFoundError on setPointerCapture
+    }
     activePointers.add(e.pointerId);
-    const pt = getNormalizedCoords(canvas, e.clientX, e.clientY);
-    sendJson({ type: 'touch', action: 'down', id: e.pointerId, x: pt.x, y: pt.y });
+    sendTouch('down', e.pointerId, e.clientX, e.clientY);
   });
 
   canvas.addEventListener('pointermove', (e) => {
     if (!activePointers.has(e.pointerId)) return;
     e.preventDefault();
-    const pt = getNormalizedCoords(canvas, e.clientX, e.clientY);
-    sendJson({ type: 'touch', action: 'move', id: e.pointerId, x: pt.x, y: pt.y });
+    sendTouch('move', e.pointerId, e.clientX, e.clientY);
   });
 
   const endPointer = (e: PointerEvent, action: 'up' | 'cancel') => {
     if (!activePointers.has(e.pointerId)) return;
     e.preventDefault();
     activePointers.delete(e.pointerId);
-    const pt = getNormalizedCoords(canvas, e.clientX, e.clientY);
-    sendJson({ type: 'touch', action, id: e.pointerId, x: pt.x, y: pt.y });
+    try {
+      if (canvas.hasPointerCapture(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    sendTouch(action, e.pointerId, e.clientX, e.clientY);
   };
 
   canvas.addEventListener('pointerup', (e) => endPointer(e, 'up'));
   canvas.addEventListener('pointercancel', (e) => endPointer(e, 'cancel'));
+  window.addEventListener('pointerup', (e) => endPointer(e, 'up'));
+  window.addEventListener('pointercancel', (e) => endPointer(e, 'cancel'));
+
+  // TouchEvent fallback + preventDefault so Tesla browser never hijacks touch for scroll/zoom
+  canvas.addEventListener(
+    'touchstart',
+    (e) => {
+      e.preventDefault();
+      // If PointerEvent already handled this touch within the last 50ms, do not double-send
+      if (performance.now() - lastPointerTouchMs < 50 && activePointers.size > 0) return;
+      closeAllPanels();
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        const tid = 1000 + t.identifier;
+        activeTouchIds.add(tid);
+        sendTouch('down', tid, t.clientX, t.clientY);
+      }
+    },
+    { passive: false }
+  );
+
+  canvas.addEventListener(
+    'touchmove',
+    (e) => {
+      e.preventDefault();
+      if (activeTouchIds.size === 0) return;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        const tid = 1000 + t.identifier;
+        if (!activeTouchIds.has(tid)) continue;
+        sendTouch('move', tid, t.clientX, t.clientY);
+      }
+    },
+    { passive: false }
+  );
+
+  const endTouchFallback = (e: TouchEvent, action: 'up' | 'cancel') => {
+    if (activeTouchIds.size === 0) return;
+    e.preventDefault();
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      const tid = 1000 + t.identifier;
+      if (!activeTouchIds.has(tid)) continue;
+      activeTouchIds.delete(tid);
+      sendTouch(action, tid, t.clientX, t.clientY);
+    }
+  };
+
+  canvas.addEventListener('touchend', (e) => endTouchFallback(e, 'up'), { passive: false });
+  canvas.addEventListener('touchcancel', (e) => endTouchFallback(e, 'cancel'), { passive: false });
+
+  window.addEventListener('blur', () => {
+    if (activePointers.size > 0 || activeTouchIds.size > 0) {
+      activePointers.clear();
+      activeTouchIds.clear();
+      sendJson({ type: 'touch', action: 'cancel', id: 0, x: 0, y: 0 });
+    }
+  });
 
   canvas.addEventListener(
     'wheel',
@@ -711,6 +791,7 @@ if (initDec === 'wasm' || initDec === 'webcodecs' || initDec === 'auto') {
   getEngine: () => decoder.getActiveEngine(),
   getCanvas: () => activeCanvas,
   getServerInfo: () => serverInfo,
+  getTouchEventsSent: () => touchEventsSent,
   sendJson,
 };
 
