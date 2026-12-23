@@ -31,7 +31,8 @@ class TesdeckForegroundService : Service() {
         val fps: Int = 30,
         val bitrate: Int = 6_000_000,
         val mirror: Boolean = false,
-        val decor: Boolean = false
+        val decor: Boolean = false,
+        val enableLocalVpn: Boolean = true
     )
 
     data class ServiceState(
@@ -63,6 +64,7 @@ class TesdeckForegroundService : Service() {
         const val EXTRA_BITRATE = "bitrate"
         const val EXTRA_MIRROR = "mirror"
         const val EXTRA_DECOR = "decor"
+        const val EXTRA_ENABLE_VPN = "enable_vpn"
 
         private val _state = MutableStateFlow(ServiceState())
         val state: StateFlow<ServiceState> = _state.asStateFlow()
@@ -79,6 +81,7 @@ class TesdeckForegroundService : Service() {
                 putExtra(EXTRA_BITRATE, config.bitrate)
                 putExtra(EXTRA_MIRROR, config.mirror)
                 putExtra(EXTRA_DECOR, config.decor)
+                putExtra(EXTRA_ENABLE_VPN, config.enableLocalVpn)
             }
             context.startForegroundService(intent)
         }
@@ -169,7 +172,8 @@ class TesdeckForegroundService : Service() {
                     fps = intent.getIntExtra(EXTRA_FPS, 30),
                     bitrate = intent.getIntExtra(EXTRA_BITRATE, 6_000_000),
                     mirror = intent.getBooleanExtra(EXTRA_MIRROR, false),
-                    decor = intent.getBooleanExtra(EXTRA_DECOR, false)
+                    decor = intent.getBooleanExtra(EXTRA_DECOR, false),
+                    enableLocalVpn = intent.getBooleanExtra(EXTRA_ENABLE_VPN, true)
                 )
                 activePort = cfg.port
                 startForegroundCompat(buildNotification("tesdeck 시작 중...", cfg.port, false, 0))
@@ -264,7 +268,7 @@ class TesdeckForegroundService : Service() {
 
                 daemonActive = true
 
-                // Step 2: If triggered by Car Bluetooth, toggle Wi-Fi OFF / Mobile Data ON / Hotspot ON / VPN ON
+                // Step 2: If triggered by Car Bluetooth, toggle Wi-Fi OFF / Mobile Data ON / Hotspot ON
                 if (carAutoConnect) {
                     val autoCfg = CarAutoConfig.load(applicationContext)
                     val wifiAct = if (autoCfg.disableWifiOnConnect) "off" else null
@@ -280,10 +284,19 @@ class TesdeckForegroundService : Service() {
                         )
                         Log.i("tesdeck", "Car connect network apply: $netRes")
                     }
-                    if (autoCfg.enableVpnOnConnect && VpnService.prepare(applicationContext) == null) {
-                        val vip = TlsCertManager.getVirtualIp(applicationContext)
-                        TesdeckVpnService.start(applicationContext, vip)
-                    }
+                }
+
+                // Step 3: Automatically turn on local VPN (7.7.7.7/32) whenever tesdeck starts
+                val shouldEnableVpn = if (carAutoConnect) {
+                    CarAutoConfig.load(applicationContext).enableVpnOnConnect
+                } else {
+                    cfg.enableLocalVpn
+                }
+                if (shouldEnableVpn && !TesdeckVpnService.state.value.active &&
+                    VpnService.prepare(applicationContext) == null
+                ) {
+                    val vip = TlsCertManager.getVirtualIp(applicationContext)
+                    TesdeckVpnService.start(applicationContext, vip)
                 }
 
                 markRunning(cfg, certBytes != null, infoJson)
@@ -362,6 +375,11 @@ class TesdeckForegroundService : Service() {
         val wasActive = daemonActive
         val portToStop = activePort
         daemonActive = false
+
+        // Always stop local VPN together when stopping tesdeck manually
+        if (!preserveError && TesdeckVpnService.state.value.active) {
+            TesdeckVpnService.stop(applicationContext)
+        }
 
         if (!preserveError || wasActive) {
             Thread {

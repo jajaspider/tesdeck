@@ -249,85 +249,6 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
-        <!-- Phase 3A: Tesla Local VPN Bypass Card -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="16dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="테슬라 로컬 VPN (사설 IP 차단 우회)"
-                android:textColor="#98A2B3"
-                android:textSize="12sp" />
-
-            <TextView
-                android:id="@+id/txt_vpn_status"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="꺼짐"
-                android:textColor="#98A2B3"
-                android:textSize="14sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:id="@+id/txt_vpn_error"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:textColor="#EF4444"
-                android:textSize="12sp"
-                android:visibility="gone" />
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:gravity="center_vertical"
-                android:orientation="horizontal">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="가상 공인 IP (/32)"
-                    android:textColor="#F3F5FA"
-                    android:textSize="14sp" />
-
-                <EditText
-                    android:id="@+id/edit_virtual_ip"
-                    android:layout_width="136dp"
-                    android:layout_height="40dp"
-                    android:background="#1E2433"
-                    android:gravity="center"
-                    android:inputType="phone"
-                    android:text="7.7.7.7"
-                    android:textColor="#F3F5FA"
-                    android:textSize="14sp" />
-            </LinearLayout>
-
-            <Button
-                android:id="@+id/btn_toggle_vpn"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
-                android:text="로컬 VPN 켜기" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
-                android:text="• 5GHz 핫스팟 + 테슬라 '주행 중 Wi-Fi 유지'와 함께 사용\n• 외부 서버를 거치지 않으나, Android 정책상 기존 VPN 앱(Tailscale 등)은 일시 해제됩니다."
-                android:textColor="#64748B"
-                android:textSize="11sp" />
-        </LinearLayout>
-
         <!-- Phase 4: Car Bluetooth Automation Card -->
         <LinearLayout
             android:layout_width="match_parent"
@@ -405,20 +326,119 @@
                 android:textColor="#CBD5E1"
                 android:textSize="13sp" />
 
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="• 승차 시 tesdeck과 차량용 네트워크가 자동으로 켜지고, 하차 10초 뒤 원복됩니다."
+                android:textColor="#64748B"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- Collapsible Advanced Settings Toggle -->
+        <Button
+            android:id="@+id/btn_toggle_advanced"
+            style="@style/Widget.Material3.Button.TextButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="8dp"
+            android:text="고급 설정 펼치기 (해상도 · 로컬 VPN · HTTPS) ▾"
+            android:textColor="#98A2B3"
+            android:textSize="13sp" />
+
+        <!-- Collapsible Advanced Settings Section -->
+        <LinearLayout
+            android:id="@+id/layout_advanced_settings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+        <!-- Phase 3A: Tesla Local VPN Bypass Card (integrated into tesdeck Start by default) -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="테슬라 로컬 VPN (tesdeck 시작 시 자동 연동)"
+                android:textColor="#98A2B3"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txt_vpn_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="꺼짐"
+                android:textColor="#98A2B3"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/txt_vpn_error"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textColor="#EF4444"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
             <com.google.android.material.materialswitch.MaterialSwitch
                 android:id="@+id/switch_car_vpn_on"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
                 android:checked="true"
-                android:text="승차 시 로컬 VPN 자동 켜기"
-                android:textColor="#CBD5E1"
+                android:text="tesdeck 시작 시 테슬라 로컬 VPN 자동 켜기"
+                android:textColor="#F3F5FA"
                 android:textSize="13sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="가상 공인 IP (/32)"
+                    android:textColor="#F3F5FA"
+                    android:textSize="14sp" />
+
+                <EditText
+                    android:id="@+id/edit_virtual_ip"
+                    android:layout_width="136dp"
+                    android:layout_height="40dp"
+                    android:background="#1E2433"
+                    android:gravity="center"
+                    android:inputType="phone"
+                    android:text="7.7.7.7"
+                    android:textColor="#F3F5FA"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btn_toggle_vpn"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="로컬 VPN 단독 켜기" />
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="• 승차 시 엔진을 먼저 띄운 뒤 Wi-Fi·데이터·핫스팟·VPN을 순차 적용합니다.\n• 하차(블루투스 해제) 시 10초 유예 후 핫스팟·VPN·서버를 종료하고 Wi-Fi를 복구합니다."
+                android:text="• 테슬라 브라우저의 사설 IP 차단을 우회하기 위해 기본 자동 활성화됩니다.\n• PC Wi-Fi에서 Tailscale을 유지하며 테스트할 때만 위 스위치를 끄세요."
                 android:textColor="#64748B"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -629,6 +649,7 @@
                 android:layout_marginTop="4dp"
                 android:text="시스템 태스크바 표시 (--decor / One UI DeX)"
                 android:textColor="#F3F5FA" />
+        </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

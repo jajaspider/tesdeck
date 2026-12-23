@@ -79,7 +79,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchMirror: MaterialSwitch
     private lateinit var switchDecor: MaterialSwitch
 
-    // Phase 3: Local VPN controls
+    // Phase 3: Local VPN controls & Advanced section
+    private lateinit var btnToggleAdvanced: Button
+    private lateinit var layoutAdvancedSettings: LinearLayout
     private lateinit var txtVpnStatus: TextView
     private lateinit var txtVpnError: TextView
     private lateinit var editVirtualIp: EditText
@@ -107,9 +109,11 @@ class MainActivity : AppCompatActivity() {
 
     private var primaryCopyUrl: String = "http://localhost:8080"
     private var pendingVpnIp: String = TesdeckVpnService.DEFAULT_VIRTUAL_IP
+    private var pendingStartConfig: TesdeckForegroundService.ServerConfig? = null
     private var selectedCarBtAddress: String = ""
     private var selectedCarBtName: String = ""
     private var bindingCarUi: Boolean = false
+    private var advancedExpanded: Boolean = false
 
     @Volatile
     private var builtinAdbConnected: Boolean = false
@@ -138,6 +142,17 @@ class MainActivity : AppCompatActivity() {
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val pendingCfg = pendingStartConfig
+        pendingStartConfig = null
+        if (pendingCfg != null) {
+            if (result.resultCode == Activity.RESULT_OK) {
+                TesdeckForegroundService.start(this, pendingCfg.copy(enableLocalVpn = true))
+            } else {
+                Toast.makeText(this, "로컬 VPN 권한이 거부되어 서버만 시작합니다.", Toast.LENGTH_LONG).show()
+                TesdeckForegroundService.start(this, pendingCfg.copy(enableLocalVpn = false))
+            }
+            return@registerForActivityResult
+        }
         if (result.resultCode == Activity.RESULT_OK) {
             TesdeckVpnService.start(this, pendingVpnIp)
         } else {
@@ -196,6 +211,8 @@ class MainActivity : AppCompatActivity() {
         switchMirror = findViewById(R.id.switch_mirror)
         switchDecor = findViewById(R.id.switch_decor)
 
+        btnToggleAdvanced = findViewById(R.id.btn_toggle_advanced)
+        layoutAdvancedSettings = findViewById(R.id.layout_advanced_settings)
         txtVpnStatus = findViewById(R.id.txt_vpn_status)
         txtVpnError = findViewById(R.id.txt_vpn_error)
         editVirtualIp = findViewById(R.id.edit_virtual_ip)
@@ -249,6 +266,15 @@ class MainActivity : AppCompatActivity() {
         btnCopyUrl.setOnClickListener { copyPrimaryUrl() }
         btnToggleServer.setOnClickListener { onToggleServerClicked() }
         btnToggleVpn.setOnClickListener { onToggleVpnClicked() }
+        btnToggleAdvanced.setOnClickListener {
+            advancedExpanded = !advancedExpanded
+            layoutAdvancedSettings.visibility = if (advancedExpanded) View.VISIBLE else View.GONE
+            btnToggleAdvanced.text = if (advancedExpanded) {
+                "고급 설정 접기 ▴"
+            } else {
+                "고급 설정 펼치기 (해상도 · 로컬 VPN · HTTPS) ▾"
+            }
+        }
 
         btnPickCarBt.setOnClickListener { onPickCarBluetoothClicked() }
         val carSwitchListener = { _: View, _: Boolean ->
@@ -799,8 +825,14 @@ class MainActivity : AppCompatActivity() {
         val preset = presets[presetIdx]
         val port = editPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8080
         val tlsPort = editTlsPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8443
+        val ip = editVirtualIp.text.toString().trim().ifEmpty { TesdeckVpnService.DEFAULT_VIRTUAL_IP }
+        if (TesdeckVpnService.isValidPublicStyleIpv4(ip)) {
+            TlsCertManager.saveVirtualIp(this, ip)
+            pendingVpnIp = ip
+        }
         saveTlsInputsFromUi()
 
+        val wantVpn = switchCarVpnOn.isChecked
         val cfg = TesdeckForegroundService.ServerConfig(
             port = port,
             tlsPort = tlsPort,
@@ -810,9 +842,19 @@ class MainActivity : AppCompatActivity() {
             fps = preset.fps,
             bitrate = preset.bitrate,
             mirror = switchMirror.isChecked,
-            decor = switchDecor.isChecked
+            decor = switchDecor.isChecked,
+            enableLocalVpn = wantVpn
         )
         CarAutoConfig.saveLastServerConfig(this, presetIdx, cfg)
+
+        if (wantVpn && !TesdeckVpnService.state.value.active) {
+            val prepareIntent = VpnService.prepare(this)
+            if (prepareIntent != null) {
+                pendingStartConfig = cfg
+                vpnConsentLauncher.launch(prepareIntent)
+                return
+            }
+        }
         TesdeckForegroundService.start(this, cfg)
     }
 
