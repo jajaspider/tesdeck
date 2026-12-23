@@ -61,17 +61,49 @@ openssl pkcs12 -export \
 
 > **보안 주의:** 발급받은 `tesdeck.p12` 개인키 파일은 절대 공개 Git 저장소나 외부에 공유하지 마세요. `tesdeck` 앱은 가져온 `.p12`를 앱 전용 비공개 저장소(`0600`)에만 보관합니다.
 
-### 3.3 `tesdeck` 앱 등록 및 접속
+### 3.3 `tesdeck` 앱 등록 및 접속 (수동 또는 원격 자동 갱신)
+
+#### 방법 A: 원격 자동 갱신 (권장 — 90일마다 APK 재빌드/수동 복사 불필요)
+개인 서버에서 `scripts/renew-tls-cert.sh`를 cron으로 주기 실행해 최신 `.p12`를 생성하고, **Bearer 토큰으로 보호된 HTTPS 엔드포인트**로 서빙합니다.
+
+```bash
+# 서버 cron 예시 (매주 일요일 새벽 4시 체크 — 만료 30일 이내일 때만 갱신)
+0 4 * * 0 DOMAIN="tesdeck.example.com" \
+  P12_PASSWORD="<strong-p12-password>" \
+  OUT_P12="/var/www/tesdeck-cert/tesdeck.p12" \
+  CERTBOT_DNS_ARGS="--dns-cloudflare --dns-cloudflare-credentials /root/.secrets/cloudflare.ini" \
+  /path/to/tesdeck/scripts/renew-tls-cert.sh
+```
+
+Nginx Bearer 토큰 보호 예시:
+```nginx
+location = /tesdeck-cert/tesdeck.p12 {
+    if ($http_authorization != "Bearer <YOUR_LONG_RANDOM_TOKEN>") {
+        return 403;
+    }
+    alias /var/www/tesdeck-cert/tesdeck.p12;
+    default_type application/x-pkcs12;
+    add_header Cache-Control "no-store";
+}
+```
+
+그다음 `tesdeck` 앱의 **커스텀 HTTPS / WSS** 카드에 아래 값을 한 번만 입력하고 **`원격 갱신`**을 누릅니다(또는 `.gitignore`된 `android-app/local.properties`에 `tesdeck.tls.*`로 지정해 빌드 시 기본값으로 주입):
+- 개인 도메인: `tesdeck.example.com` (Cloudflare DNS는 반드시 **DNS 전용 / 회색 구름**, A 레코드 `7.7.7.7`)
+- 원격 `.p12` 자동 갱신 URL: `https://example.com/tesdeck-cert/tesdeck.p12`
+- 원격 Bearer 토큰: `<YOUR_LONG_RANDOM_TOKEN>`
+- `.p12` 비밀번호 / 포트(`8443`)
+
+이후 앱이나 서버가 시작될 때마다 만료일을 자동 확인해 **만료 15일 이내**면 백그라운드에서 최신 인증서로 자동 교체합니다.
+
+#### 방법 B: 수동 `.p12` 파일 가져오기
 1. `tesdeck.p12` 파일을 스마트폰으로 복사합니다.
-2. `tesdeck` 앱의 **커스텀 HTTPS / WSS** 카드에서:
-   - 개인 도메인: `local.example.com`
-   - 비밀번호: `.p12` 생성 시 지정한 비밀번호
-   - TLS 포트: `8443` (기본값)
-   - **`.p12 인증서 가져오기`** 클릭해 `tesdeck.p12` 선택 → 인증서 만료일이 녹색으로 표시되면 완료!
-3. **로컬 VPN 켜기 (`7.7.7.7`)** + **tesdeck 시작** 클릭.
-4. 테슬라 브라우저에서 접속 및 북마크:
+2. `tesdeck` 앱의 **커스텀 HTTPS / WSS** 카드에서 도메인/비밀번호/포트(`8443`) 입력 후 **`.p12 선택`**을 눌러 파일을 등록합니다.
+
+### 3.4 테슬라 브라우저 접속
+1. **로컬 VPN 켜기 (`7.7.7.7`)** + **tesdeck 시작** 클릭.
+2. 테슬라 브라우저에서 접속 및 북마크:
    ```text
-   https://local.example.com:8443
+   https://tesdeck.example.com:8443
    ```
    우상단 HUD 배지가 녹색 **`WebCodecs`**로 표시되면 하드웨어 가속 디코딩이 동작 중입니다.
 
@@ -82,4 +114,4 @@ openssl pkcs12 -export \
 | 차량 인포테인먼트 | 권장 프리셋 | 비고 |
 | :--- | :--- | :--- |
 | **Intel Atom (MCU2)** | `MCU2 Eco` (`1024×640 · 15fps · 1.5Mbps`) | 브라우저 메모리/CPU 안정성 최우선 |
-| **AMD Ryzen (MCU3)** | `Balanced` (`1280×800 · 30fps · 4Mbps`) 또는 `MCU3 Crisp` (`60fps`) | HTTPS + WebCodecs 조합 시 가장 쾌적 |
+| **AMD Ryzen (MCU3)** | `Crisp Wide` (`1600×1000 · 30fps`) 또는 `Tesla FHD+` (`1920×1200 · 30~60fps`) | HTTPS + WebCodecs 조합 시 가장 쾌적, `⚙ 설정`에서 UI 크기(DPI) 실시간 조절 가능 |

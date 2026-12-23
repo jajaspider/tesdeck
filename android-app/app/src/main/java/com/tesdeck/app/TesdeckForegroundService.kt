@@ -189,6 +189,11 @@ class TesdeckForegroundService : Service() {
             try {
                 val svc = remoteService ?: throw IllegalStateException("Shizuku 서비스 미연결")
                 val apkPath = applicationInfo.sourceDir
+                try {
+                    TlsCertManager.syncRemoteCert(applicationContext, force = false)
+                } catch (_: Throwable) {
+                    // Best-effort auto-renewal; fall back to cached certificate if offline
+                }
                 val certBytes = TlsCertManager.readCertBytes(applicationContext)
                 val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
                 val effectiveTlsPort = if (certBytes != null) cfg.tlsPort else 0

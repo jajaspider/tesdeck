@@ -1,6 +1,20 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.isFile) {
+        f.inputStream().use { load(it) }
+    }
+}
+
+fun localPropString(key: String, defaultValue: String = ""): String {
+    val raw = localProps.getProperty(key, defaultValue) ?: defaultValue
+    return raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }
 
 android {
@@ -13,6 +27,13 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.2.0"
+
+        // Optional local-only defaults from gitignored local.properties (empty in public builds)
+        buildConfigField("String", "DEFAULT_TLS_DOMAIN", "\"${localPropString("tesdeck.tls.domain")}\"")
+        buildConfigField("String", "DEFAULT_TLS_CERT_URL", "\"${localPropString("tesdeck.tls.certUrl")}\"")
+        buildConfigField("String", "DEFAULT_TLS_CERT_TOKEN", "\"${localPropString("tesdeck.tls.certToken")}\"")
+        buildConfigField("String", "DEFAULT_TLS_PASSWORD", "\"${localPropString("tesdeck.tls.password")}\"")
+        buildConfigField("int", "DEFAULT_TLS_PORT", (localProps.getProperty("tesdeck.tls.port")?.toIntOrNull() ?: 8443).toString())
     }
 
     buildTypes {

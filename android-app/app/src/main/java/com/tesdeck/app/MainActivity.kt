@@ -22,7 +22,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.materialswitch.MaterialSwitch
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity() {
@@ -65,8 +67,11 @@ class MainActivity : AppCompatActivity() {
     // Phase 3: Custom HTTPS/WSS TLS controls
     private lateinit var txtTlsStatus: TextView
     private lateinit var editTlsDomain: EditText
+    private lateinit var editTlsCertUrl: EditText
+    private lateinit var editTlsCertToken: EditText
     private lateinit var editTlsPort: EditText
     private lateinit var editTlsPassword: EditText
+    private lateinit var btnSyncCert: Button
     private lateinit var btnImportCert: Button
     private lateinit var btnClearCert: Button
 
@@ -112,13 +117,15 @@ class MainActivity : AppCompatActivity() {
         if (uri == null) return@registerForActivityResult
         val pass = editTlsPassword.text.toString()
         val domain = editTlsDomain.text.toString().trim()
+        val certUrl = editTlsCertUrl.text.toString().trim()
+        val certToken = editTlsCertToken.text.toString().trim()
         val tlsPort = editTlsPort.text.toString().trim().toIntOrNull() ?: 8443
         try {
             val summary = TlsCertManager.importCert(this, uri, pass)
-            TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass)
+            TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass, certUrl, certToken)
             updateTlsUi()
             renderUrls()
-            Toast.makeText(this, "인증서 등록 완료 (만료: ${summary.expiresAt})", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "인증서 등록 완료 (만료: ${summary.expiresAt}, ${summary.daysRemaining}일 남음)", Toast.LENGTH_LONG).show()
         } catch (t: Throwable) {
             Toast.makeText(this, "인증서 로드 실패: ${t.message}", Toast.LENGTH_LONG).show()
         }
@@ -147,8 +154,11 @@ class MainActivity : AppCompatActivity() {
 
         txtTlsStatus = findViewById(R.id.txt_tls_status)
         editTlsDomain = findViewById(R.id.edit_tls_domain)
+        editTlsCertUrl = findViewById(R.id.edit_tls_cert_url)
+        editTlsCertToken = findViewById(R.id.edit_tls_cert_token)
         editTlsPort = findViewById(R.id.edit_tls_port)
         editTlsPassword = findViewById(R.id.edit_tls_password)
+        btnSyncCert = findViewById(R.id.btn_sync_cert)
         btnImportCert = findViewById(R.id.btn_import_cert)
         btnClearCert = findViewById(R.id.btn_clear_cert)
 
@@ -159,9 +169,11 @@ class MainActivity : AppCompatActivity() {
         )
         spinnerPreset.adapter = adapter
 
-        // Restore persisted Phase 3 settings
+        // Restore persisted Phase 3 settings (with optional gitignored BuildConfig defaults)
         editVirtualIp.setText(TlsCertManager.getVirtualIp(this))
         editTlsDomain.setText(TlsCertManager.getTlsDomain(this))
+        editTlsCertUrl.setText(TlsCertManager.getTlsCertUrl(this))
+        editTlsCertToken.setText(TlsCertManager.getTlsCertToken(this))
         editTlsPort.setText(TlsCertManager.getTlsPort(this).toString())
         editTlsPassword.setText(TlsCertManager.getTlsPassword(this))
 
@@ -169,6 +181,7 @@ class MainActivity : AppCompatActivity() {
         btnCopyUrl.setOnClickListener { copyPrimaryUrl() }
         btnToggleServer.setOnClickListener { onToggleServerClicked() }
         btnToggleVpn.setOnClickListener { onToggleVpnClicked() }
+        btnSyncCert.setOnClickListener { triggerRemoteCertSync(force = true) }
         btnImportCert.setOnClickListener {
             certPickerLauncher.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*"))
         }
@@ -204,6 +217,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        // Check remote TLS certificate expiry on startup and auto-renew if needed
+        if (TlsCertManager.getTlsCertUrl(this).isNotBlank()) {
+            triggerRemoteCertSync(force = false)
+        }
     }
 
     override fun onResume() {
@@ -211,6 +228,59 @@ class MainActivity : AppCompatActivity() {
         updateShizukuUi()
         updateTlsUi()
         renderUrls()
+    }
+
+    private fun saveTlsInputsFromUi() {
+        val tlsPort = editTlsPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8443
+        TlsCertManager.saveTlsSettings(
+            context = this,
+            domain = editTlsDomain.text.toString().trim(),
+            tlsPort = tlsPort,
+            password = editTlsPassword.text.toString(),
+            certUrl = editTlsCertUrl.text.toString().trim(),
+            certToken = editTlsCertToken.text.toString().trim()
+        )
+    }
+
+    private fun triggerRemoteCertSync(force: Boolean) {
+        saveTlsInputsFromUi()
+        val url = TlsCertManager.getTlsCertUrl(this)
+        if (url.isBlank()) {
+            if (force) {
+                Toast.makeText(this, "원격 .p12 자동 갱신 URL을 먼저 입력해 주세요.", Toast.LENGTH_LONG).show()
+            }
+            return
+        }
+        btnSyncCert.isEnabled = false
+        if (force) {
+            txtTlsStatus.text = "원격 인증서 확인/다운로드 중..."
+            txtTlsStatus.setTextColor(0xFF60A5FA.toInt())
+        }
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                TlsCertManager.syncRemoteCert(applicationContext, force = force)
+            }
+            btnSyncCert.isEnabled = true
+            updateTlsUi()
+            renderUrls()
+            when (result.status) {
+                TlsCertManager.SyncStatus.UPDATED -> {
+                    val extra = if (TesdeckForegroundService.state.value.running) " (서버 재시작 시 적용)" else ""
+                    Toast.makeText(this@MainActivity, "${result.message}$extra", Toast.LENGTH_LONG).show()
+                }
+                TlsCertManager.SyncStatus.UP_TO_DATE -> {
+                    if (force) {
+                        Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_SHORT).show()
+                    }
+                }
+                TlsCertManager.SyncStatus.FAILED, TlsCertManager.SyncStatus.FAILED_KEEP_EXISTING -> {
+                    if (force) {
+                        Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+                TlsCertManager.SyncStatus.SKIPPED_NO_URL -> Unit
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -251,9 +321,25 @@ class MainActivity : AppCompatActivity() {
     private fun updateTlsUi() {
         val summary = TlsCertManager.inspectInstalledCert(this)
         if (summary.installed) {
-            txtTlsStatus.text = "인증서 활성: ${summary.subject} (만료: ${summary.expiresAt})"
-            txtTlsStatus.setTextColor(0xFF22C55E.toInt())
             btnClearCert.visibility = View.VISIBLE
+            when {
+                !summary.valid -> {
+                    txtTlsStatus.text = "인증서 오류 (${summary.error ?: "비밀번호 확인 필요"})"
+                    txtTlsStatus.setTextColor(0xFFEF4444.toInt())
+                }
+                summary.isExpired -> {
+                    txtTlsStatus.text = "인증서 만료됨 (${summary.expiresAt}) — 원격 갱신 또는 재등록 필요"
+                    txtTlsStatus.setTextColor(0xFFEF4444.toInt())
+                }
+                summary.needsRenewal -> {
+                    txtTlsStatus.text = "만료 임박: ${summary.subject} (${summary.expiresAt} · ${summary.daysRemaining}일 남음)"
+                    txtTlsStatus.setTextColor(0xFFF59E0B.toInt())
+                }
+                else -> {
+                    txtTlsStatus.text = "인증서 활성: ${summary.subject} (만료: ${summary.expiresAt} · ${summary.daysRemaining}일 남음)"
+                    txtTlsStatus.setTextColor(0xFF22C55E.toInt())
+                }
+            }
         } else {
             txtTlsStatus.text = "미설정 — 무설정 HTTP (WASM) 모드로 동작"
             txtTlsStatus.setTextColor(0xFF98A2B3.toInt())
@@ -319,9 +405,7 @@ class MainActivity : AppCompatActivity() {
         val preset = presets.getOrElse(spinnerPreset.selectedItemPosition) { presets[0] }
         val port = editPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8080
         val tlsPort = editTlsPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8443
-        val domain = editTlsDomain.text.toString().trim()
-        val pass = editTlsPassword.text.toString()
-        TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass)
+        saveTlsInputsFromUi()
 
         val cfg = TesdeckForegroundService.ServerConfig(
             port = port,

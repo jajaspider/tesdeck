@@ -22,6 +22,11 @@ captures/
 *.class
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+android-app/app/src/main/assets/tls/
 
 # Node / Web
 node_modules/

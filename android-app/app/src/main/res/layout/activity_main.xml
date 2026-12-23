@@ -243,8 +243,34 @@
                 android:layout_height="42dp"
                 android:layout_marginTop="10dp"
                 android:background="#1E2433"
-                android:hint="개인 도메인 (예: local.example.com)"
+                android:hint="개인 도메인 (예: tesdeck.example.com)"
                 android:inputType="textUri"
+                android:paddingHorizontal="12dp"
+                android:textColor="#F3F5FA"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/edit_tls_cert_url"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="#1E2433"
+                android:hint="원격 .p12 자동 갱신 URL (https://..., 선택)"
+                android:inputType="textUri"
+                android:paddingHorizontal="12dp"
+                android:textColor="#F3F5FA"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/edit_tls_cert_token"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="8dp"
+                android:background="#1E2433"
+                android:hint="원격 Bearer 토큰 (선택)"
+                android:inputType="textPassword"
                 android:paddingHorizontal="12dp"
                 android:textColor="#F3F5FA"
                 android:textColorHint="#64748B"
@@ -291,23 +317,40 @@
                 android:orientation="horizontal">
 
                 <Button
+                    android:id="@+id/btn_sync_cert"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:text="원격 갱신" />
+
+                <Button
                     android:id="@+id/btn_import_cert"
                     style="@style/Widget.Material3.Button.TonalButton"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text=".p12 인증서 가져오기" />
+                    android:text=".p12 선택" />
 
                 <Button
                     android:id="@+id/btn_clear_cert"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="4dp"
                     android:text="삭제"
                     android:textColor="#EF4444"
                     android:visibility="gone" />
             </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="• 원격 URL 설정 시 앱/서버 시작마다 만료일 확인 → 만료 15일 이내면 자동 갱신"
+                android:textColor="#64748B"
+                android:textSize="11sp" />
         </LinearLayout>
 
         <!-- Display & Stream Configuration Card -->
