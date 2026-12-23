@@ -37,6 +37,9 @@ public final class TesdeckUserService extends ITesdeckService.Stub {
     @Override
     public synchronized void startServer(
             int port,
+            int tlsPort,
+            byte[] tlsPkcs12Bytes,
+            String tlsPassword,
             int width,
             int height,
             int dpi,
@@ -51,6 +54,9 @@ public final class TesdeckUserService extends ITesdeckService.Stub {
 
             TesdeckEngine.Config cfg = new TesdeckEngine.Config();
             cfg.port = port;
+            cfg.tlsPort = tlsPort;
+            cfg.tlsPkcs12Bytes = tlsPkcs12Bytes;
+            cfg.tlsPassword = tlsPassword != null ? tlsPassword : "";
             cfg.width = width;
             cfg.height = height;
             cfg.dpi = dpi;

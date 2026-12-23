@@ -34,6 +34,15 @@
                 android:value="Local virtual display H.264 streaming server hosted via Shizuku" />
         </service>
 
+        <service
+            android:name=".TesdeckVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+
         <provider
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"

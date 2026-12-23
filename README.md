@@ -43,7 +43,7 @@ adb install -r android-app/app/build/outputs/apk/debug/app-debug.apk
 ## 개발 단계
 1. **Phase 1 — PC Chrome PoC (완료):** `adb` + `VirtualDisplay` + H.264 WebSocket + `<canvas>` 하이브리드 디코더 + 키보드/앱 아이콘/최근 앱 스위처
 2. **Phase 2 — Android 정식 앱 + Shizuku (완료):** PC 없이 폰 단독 구동 APK + `Shizuku UserService` + 웹 에셋 내장
-3. **Phase 3 — 테슬라 실차 진입 레이어 (예정):** 로컬 `VpnService` 사설 IP 우회 + 커스텀 HTTPS 인증서(`WebCodecs`) + 실차 주행 안정성 튜닝
+3. **Phase 3 — 테슬라 실차 진입 레이어 (완료):** 로컬 `VpnService` 사설 IP 우회 + 커스텀 HTTPS/WSS(`.p12`) `WebCodecs` 지원 + 주행 중 재연결 복원력 ([테슬라 실차 설정 가이드](docs/TESLA_SETUP_GUIDE.md))
 
 ## 브랜치 전략
 - `develop`: 기본 개발 브랜치

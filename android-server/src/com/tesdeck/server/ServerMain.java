@@ -1,6 +1,8 @@
 package com.tesdeck.server;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -19,6 +21,25 @@ public final class ServerMain {
             switch (args[i]) {
                 case "--port":
                     config.port = Integer.parseInt(args[++i]);
+                    break;
+                case "--tls-port":
+                    config.tlsPort = Integer.parseInt(args[++i]);
+                    break;
+                case "--tls-p12": {
+                    File p12File = new File(args[++i]);
+                    try (FileInputStream fis = new FileInputStream(p12File);
+                         ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[4096];
+                        int n;
+                        while ((n = fis.read(buf)) != -1) baos.write(buf, 0, n);
+                        config.tlsPkcs12Bytes = baos.toByteArray();
+                    } catch (Exception e) {
+                        System.err.println("[tesdeck] Failed to read --tls-p12: " + e.getMessage());
+                    }
+                    break;
+                }
+                case "--tls-password":
+                    config.tlsPassword = args[++i];
                     break;
                 case "--width":
                     config.width = Integer.parseInt(args[++i]);

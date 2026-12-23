@@ -3,6 +3,7 @@ package com.tesdeck.server;
 import org.json.JSONObject;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
@@ -14,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.util.Base64;
 import java.util.HashMap;
@@ -25,6 +27,11 @@ import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
 
 /**
  * Lightweight zero-dependency HTTP + RFC 6455 WebSocket server embedded in the Android daemon.
@@ -45,23 +52,43 @@ public final class WebServer {
         byte[] getAppIconPng(String packageName);
     }
 
+    public static final class TlsConfig {
+        public final int port;
+        public final byte[] pkcs12Bytes;
+        public final String password;
+
+        public TlsConfig(int port, byte[] pkcs12Bytes, String password) {
+            this.port = port;
+            this.pkcs12Bytes = pkcs12Bytes;
+            this.password = password != null ? password : "";
+        }
+    }
+
     private final int port;
     private final StaticAssetProvider assetProvider;
     private final ControlHandler handler;
+    private final TlsConfig tlsConfig;
 
     private ServerSocket serverSocket;
+    private SSLServerSocket tlsServerSocket;
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile boolean tlsActive = false;
     private final Set<WsClient> clients = new CopyOnWriteArraySet<>();
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
     public WebServer(int port, File webRoot, ControlHandler handler) {
-        this(port, fileAssetProvider(webRoot), handler);
+        this(port, fileAssetProvider(webRoot), handler, null);
     }
 
     public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler) {
+        this(port, assetProvider, handler, null);
+    }
+
+    public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler, TlsConfig tlsConfig) {
         this.port = port;
         this.assetProvider = assetProvider;
         this.handler = handler;
+        this.tlsConfig = tlsConfig;
     }
 
     public static StaticAssetProvider fileAssetProvider(File webRoot) {
@@ -119,10 +146,63 @@ public final class WebServer {
                 }
             }
         });
+
+        if (tlsConfig != null && tlsConfig.pkcs12Bytes != null && tlsConfig.pkcs12Bytes.length > 0 && tlsConfig.port > 0) {
+            startTlsListener(tlsConfig);
+        }
+    }
+
+    private void startTlsListener(TlsConfig cfg) throws IOException {
+        try {
+            char[] pass = cfg.password.toCharArray();
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            try (ByteArrayInputStream bais = new ByteArrayInputStream(cfg.pkcs12Bytes)) {
+                ks.load(bais, pass);
+            }
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, pass);
+
+            SSLContext sslCtx = SSLContext.getInstance("TLS");
+            sslCtx.init(kmf.getKeyManagers(), null, null);
+            SSLServerSocketFactory ssf = sslCtx.getServerSocketFactory();
+
+            SSLServerSocket sslSock = (SSLServerSocket) ssf.createServerSocket();
+            sslSock.setReuseAddress(true);
+            sslSock.bind(new InetSocketAddress("0.0.0.0", cfg.port));
+            tlsServerSocket = sslSock;
+            tlsActive = true;
+
+            executor.submit(() -> {
+                System.out.println("[tesdeck] HTTPS/WSS TLS server listening on 0.0.0.0:" + cfg.port);
+                while (running.get()) {
+                    try {
+                        Socket sock = sslSock.accept();
+                        sock.setTcpNoDelay(true);
+                        executor.submit(() -> handleConnection(sock));
+                    } catch (IOException e) {
+                        if (running.get()) {
+                            System.err.println("[tesdeck] TLS accept error: " + e.getMessage());
+                        }
+                    }
+                }
+            });
+        } catch (Exception e) {
+            tlsActive = false;
+            throw new IOException("Failed to start HTTPS/WSS TLS listener: " + e.getMessage(), e);
+        }
+    }
+
+    public boolean isTlsActive() {
+        return tlsActive;
+    }
+
+    public int getTlsPort() {
+        return (tlsActive && tlsConfig != null) ? tlsConfig.port : 0;
     }
 
     public void stop() {
         running.set(false);
+        tlsActive = false;
         for (WsClient client : clients) {
             client.close();
         }
@@ -132,6 +212,13 @@ public final class WebServer {
                 serverSocket.close();
             } catch (IOException ignored) {
             }
+        }
+        if (tlsServerSocket != null) {
+            try {
+                tlsServerSocket.close();
+            } catch (IOException ignored) {
+            }
+            tlsServerSocket = null;
         }
         executor.shutdownNow();
     }

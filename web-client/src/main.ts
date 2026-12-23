@@ -81,6 +81,8 @@ let serverInfo: ServerInfo | null = null;
 let appsCache: LaunchableApp[] = [];
 let recentsCache: RecentApp[] = [];
 let reconnectTimer: number | null = null;
+let reconnectAttempt = 0;
+let lastServerActivityMs = Date.now();
 let renderedFrames = 0;
 let receivedBytes = 0;
 let activeCanvas: HTMLCanvasElement | null = null;
@@ -161,6 +163,8 @@ function connect(): void {
   ws = socket;
 
   socket.onopen = () => {
+    reconnectAttempt = 0;
+    lastServerActivityMs = Date.now();
     statusText.textContent = '스트림 대기 중...';
     sendJson({ type: 'keyframe' });
     sendJson({ type: 'list_apps' });
@@ -168,6 +172,7 @@ function connect(): void {
   };
 
   socket.onmessage = (event) => {
+    lastServerActivityMs = Date.now();
     if (event.data instanceof ArrayBuffer) {
       receivedBytes += event.data.byteLength;
       const packet = parseVideoPacket(event.data);
@@ -207,9 +212,11 @@ function connect(): void {
 
   socket.onclose = () => {
     overlayStatus.classList.add('visible');
-    statusText.textContent = '서버 연결 끊김 — 자동 재연결 대기 중...';
+    const delayMs = Math.min(4000, 1000 + reconnectAttempt * 500);
+    reconnectAttempt++;
+    statusText.textContent = `서버 연결 끊김 — ${(delayMs / 1000).toFixed(1)}초 후 재연결...`;
     btnRetry.classList.remove('hidden');
-    reconnectTimer = window.setTimeout(connect, 2000);
+    reconnectTimer = window.setTimeout(connect, delayMs);
   };
 
   socket.onerror = () => {
@@ -603,7 +610,7 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
-// Telemetry & RTT heartbeat loop
+// Telemetry, RTT heartbeat, and Tesla Wi-Fi stall watchdog
 window.setInterval(() => {
   hudFps.textContent = `${renderedFrames} fps`;
   const mbps = (receivedBytes * 8) / 1_000_000;
@@ -612,9 +619,35 @@ window.setInterval(() => {
   receivedBytes = 0;
 
   if (ws && ws.readyState === WebSocket.OPEN) {
+    if (Date.now() - lastServerActivityMs > 8000) {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+      return;
+    }
     sendJson({ type: 'ping', ts: performance.now() });
   }
 }, 1000);
+
+// Recover immediately when returning to Tesla browser tab or after Wi-Fi blip (P -> D)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible') return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    reconnectAttempt = 0;
+    connect();
+  } else {
+    sendJson({ type: 'keyframe' });
+  }
+});
+
+window.addEventListener('online', () => {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    reconnectAttempt = 0;
+    connect();
+  }
+});
 
 // URL query support for automated testing (?decoder=wasm|webcodecs)
 const initDec = new URLSearchParams(window.location.search).get('decoder') as DecoderPreference | null;

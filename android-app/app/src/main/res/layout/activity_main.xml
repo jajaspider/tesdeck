@@ -24,7 +24,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="2dp"
             android:layout_marginBottom="18dp"
-            android:text="Android VirtualDisplay → 브라우저 스트리밍 서버"
+            android:text="Android VirtualDisplay → 테슬라/크롬 브라우저 스트리밍"
             android:textColor="#98A2B3"
             android:textSize="13sp" />
 
@@ -133,11 +133,188 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
-        <!-- Configuration Card -->
+        <!-- Phase 3A: Tesla Local VPN Bypass Card -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="테슬라 로컬 VPN (사설 IP 차단 우회)"
+                android:textColor="#98A2B3"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txt_vpn_status"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="꺼짐"
+                android:textColor="#98A2B3"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/txt_vpn_error"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:textColor="#EF4444"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="가상 공인 IP (/32)"
+                    android:textColor="#F3F5FA"
+                    android:textSize="14sp" />
+
+                <EditText
+                    android:id="@+id/edit_virtual_ip"
+                    android:layout_width="136dp"
+                    android:layout_height="40dp"
+                    android:background="#1E2433"
+                    android:gravity="center"
+                    android:inputType="phone"
+                    android:text="7.7.7.7"
+                    android:textColor="#F3F5FA"
+                    android:textSize="14sp" />
+            </LinearLayout>
+
+            <Button
+                android:id="@+id/btn_toggle_vpn"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="로컬 VPN 켜기" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="• 5GHz 핫스팟 + 테슬라 '주행 중 Wi-Fi 유지'와 함께 사용\n• 외부 서버를 거치지 않으나, Android 정책상 기존 VPN 앱(Tailscale 등)은 일시 해제됩니다."
+                android:textColor="#64748B"
+                android:textSize="11sp" />
+        </LinearLayout>
+
+        <!-- Phase 3B: Custom HTTPS / WSS TLS Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:background="@drawable/bg_card"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="커스텀 HTTPS / WSS (WebCodecs 하드웨어 가속)"
+                android:textColor="#98A2B3"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/txt_tls_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="미설정 — 무설정 HTTP (WASM) 모드로 동작"
+                android:textColor="#98A2B3"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/edit_tls_domain"
+                android:layout_width="match_parent"
+                android:layout_height="42dp"
+                android:layout_marginTop="10dp"
+                android:background="#1E2433"
+                android:hint="개인 도메인 (예: local.example.com)"
+                android:inputType="textUri"
+                android:paddingHorizontal="12dp"
+                android:textColor="#F3F5FA"
+                android:textColorHint="#64748B"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/edit_tls_password"
+                    android:layout_width="0dp"
+                    android:layout_height="42dp"
+                    android:layout_marginEnd="8dp"
+                    android:layout_weight="1"
+                    android:background="#1E2433"
+                    android:hint=".p12 인증서 비밀번호"
+                    android:inputType="textPassword"
+                    android:paddingHorizontal="12dp"
+                    android:textColor="#F3F5FA"
+                    android:textColorHint="#64748B"
+                    android:textSize="13sp" />
+
+                <EditText
+                    android:id="@+id/edit_tls_port"
+                    android:layout_width="86dp"
+                    android:layout_height="42dp"
+                    android:background="#1E2433"
+                    android:gravity="center"
+                    android:hint="8443"
+                    android:inputType="number"
+                    android:text="8443"
+                    android:textColor="#F3F5FA"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btn_import_cert"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text=".p12 인증서 가져오기" />
+
+                <Button
+                    android:id="@+id/btn_clear_cert"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="삭제"
+                    android:textColor="#EF4444"
+                    android:visibility="gone" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Display & Stream Configuration Card -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="16dp"
             android:background="@drawable/bg_card"
             android:orientation="vertical"
             android:padding="16dp">
@@ -198,31 +375,6 @@
                 android:layout_marginTop="4dp"
                 android:text="시스템 태스크바 표시 (--decor / One UI DeX)"
                 android:textColor="#F3F5FA" />
-        </LinearLayout>
-
-        <!-- Phase 3 Preview Slot -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginBottom="16dp"
-            android:background="@drawable/bg_card"
-            android:orientation="vertical"
-            android:padding="14dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="테슬라 실차 진입 레이어 (Phase 3 예정)"
-                android:textColor="#98A2B3"
-                android:textSize="12sp" />
-
-            <TextView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
-                android:text="• 로컬 VpnService 사설 IP 우회 라우팅\n• 사용자 커스텀 HTTPS 인증서(.p12) 로드 → WebCodecs 가속"
-                android:textColor="#64748B"
-                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

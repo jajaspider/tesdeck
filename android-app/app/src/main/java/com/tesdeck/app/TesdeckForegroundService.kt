@@ -22,6 +22,7 @@ class TesdeckForegroundService : Service() {
 
     data class ServerConfig(
         val port: Int = 8080,
+        val tlsPort: Int = 8443,
         val width: Int = 1280,
         val height: Int = 800,
         val dpi: Int = 240,
@@ -36,6 +37,8 @@ class TesdeckForegroundService : Service() {
         val starting: Boolean = false,
         val statusMessage: String = "중지됨",
         val port: Int = 8080,
+        val tlsActive: Boolean = false,
+        val tlsPort: Int = 0,
         val infoJson: String = "",
         val lastError: String? = null
     )
@@ -48,6 +51,7 @@ class TesdeckForegroundService : Service() {
         const val ACTION_STOP = "com.tesdeck.app.action.STOP"
 
         const val EXTRA_PORT = "port"
+        const val EXTRA_TLS_PORT = "tls_port"
         const val EXTRA_WIDTH = "width"
         const val EXTRA_HEIGHT = "height"
         const val EXTRA_DPI = "dpi"
@@ -63,6 +67,7 @@ class TesdeckForegroundService : Service() {
             val intent = Intent(context, TesdeckForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_PORT, config.port)
+                putExtra(EXTRA_TLS_PORT, config.tlsPort)
                 putExtra(EXTRA_WIDTH, config.width)
                 putExtra(EXTRA_HEIGHT, config.height)
                 putExtra(EXTRA_DPI, config.dpi)
@@ -135,6 +140,7 @@ class TesdeckForegroundService : Service() {
             ACTION_START -> {
                 val cfg = ServerConfig(
                     port = intent.getIntExtra(EXTRA_PORT, 8080),
+                    tlsPort = intent.getIntExtra(EXTRA_TLS_PORT, 8443),
                     width = intent.getIntExtra(EXTRA_WIDTH, 1280),
                     height = intent.getIntExtra(EXTRA_HEIGHT, 800),
                     dpi = intent.getIntExtra(EXTRA_DPI, 240),
@@ -144,7 +150,7 @@ class TesdeckForegroundService : Service() {
                     decor = intent.getBooleanExtra(EXTRA_DECOR, false)
                 )
                 pendingConfig = cfg
-                startForegroundCompat(buildNotification("tesdeck 시작 중...", cfg.port))
+                startForegroundCompat(buildNotification("tesdeck 시작 중...", cfg.port, false, 0))
                 _state.value = ServiceState(
                     running = false,
                     starting = true,
@@ -183,8 +189,15 @@ class TesdeckForegroundService : Service() {
             try {
                 val svc = remoteService ?: throw IllegalStateException("Shizuku 서비스 미연결")
                 val apkPath = applicationInfo.sourceDir
+                val certBytes = TlsCertManager.readCertBytes(applicationContext)
+                val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
+                val effectiveTlsPort = if (certBytes != null) cfg.tlsPort else 0
+
                 svc.startServer(
                     cfg.port,
+                    effectiveTlsPort,
+                    certBytes,
+                    certPass,
                     cfg.width,
                     cfg.height,
                     cfg.dpi,
@@ -195,16 +208,23 @@ class TesdeckForegroundService : Service() {
                     apkPath
                 )
                 val infoJson = svc.serverInfoJson ?: ""
+                val tlsActive = certBytes != null && infoJson.contains("\"tlsActive\":true")
+                val modeTag = if (tlsActive) "HTTP+HTTPS(TLS)" else "HTTP"
                 _state.value = ServiceState(
                     running = true,
                     starting = false,
                     port = cfg.port,
-                    statusMessage = "실행 중 (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
+                    tlsActive = tlsActive,
+                    tlsPort = if (tlsActive) effectiveTlsPort else 0,
+                    statusMessage = "실행 중 · $modeTag (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
                     infoJson = infoJson,
                     lastError = null
                 )
                 val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(NOTIFICATION_ID, buildNotification("실행 중 · 포트 ${cfg.port}", cfg.port))
+                nm.notify(
+                    NOTIFICATION_ID,
+                    buildNotification("실행 중 · $modeTag", cfg.port, tlsActive, effectiveTlsPort)
+                )
             } catch (t: Throwable) {
                 fail("엔진 시작 실패: ${t.message}")
             }
@@ -255,7 +275,7 @@ class TesdeckForegroundService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
     }
 
-    private fun buildNotification(text: String, port: Int): Notification {
+    private fun buildNotification(text: String, port: Int, tlsActive: Boolean, tlsPort: Int): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0,
             Intent(this, MainActivity::class.java),
@@ -266,13 +286,15 @@ class TesdeckForegroundService : Service() {
             Intent(this, TesdeckForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val endpoints = NetworkUtils.discoverIpv4Endpoints()
-        val firstUrl = endpoints.firstOrNull()?.let { "http://${it.ip}:$port" } ?: "http://localhost:$port"
+        val vpnState = TesdeckVpnService.state.value
+        val host = if (vpnState.active) vpnState.virtualIp
+            else NetworkUtils.discoverIpv4Endpoints().firstOrNull()?.ip ?: "localhost"
+        val urlText = if (tlsActive) "https://$host:$tlsPort" else "http://$host:$port"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("tesdeck")
-            .setContentText("$text · $firstUrl")
+            .setContentText("$text · $urlText")
             .setOngoing(true)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, "중지", stopIntent)

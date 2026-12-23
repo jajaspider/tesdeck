@@ -1,9 +1,11 @@
 package com.tesdeck.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -52,7 +54,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchMirror: MaterialSwitch
     private lateinit var switchDecor: MaterialSwitch
 
+    // Phase 3: Local VPN controls
+    private lateinit var txtVpnStatus: TextView
+    private lateinit var txtVpnError: TextView
+    private lateinit var editVirtualIp: EditText
+    private lateinit var btnToggleVpn: Button
+
+    // Phase 3: Custom HTTPS/WSS TLS controls
+    private lateinit var txtTlsStatus: TextView
+    private lateinit var editTlsDomain: EditText
+    private lateinit var editTlsPort: EditText
+    private lateinit var editTlsPassword: EditText
+    private lateinit var btnImportCert: Button
+    private lateinit var btnClearCert: Button
+
     private var primaryCopyUrl: String = "http://localhost:8080"
+    private var pendingVpnIp: String = TesdeckVpnService.DEFAULT_VIRTUAL_IP
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == SHIZUKU_REQ_CODE) {
@@ -77,6 +94,34 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* optional notification permission */ }
 
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            TesdeckVpnService.start(this, pendingVpnIp)
+        } else {
+            Toast.makeText(this, "로컬 VPN 권한이 거부되었습니다.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val certPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val pass = editTlsPassword.text.toString()
+        val domain = editTlsDomain.text.toString().trim()
+        val tlsPort = editTlsPort.text.toString().trim().toIntOrNull() ?: 8443
+        try {
+            val summary = TlsCertManager.importCert(this, uri, pass)
+            TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass)
+            updateTlsUi()
+            renderUrls()
+            Toast.makeText(this, "인증서 등록 완료 (만료: ${summary.expiresAt})", Toast.LENGTH_LONG).show()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "인증서 로드 실패: ${t.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -93,6 +138,18 @@ class MainActivity : AppCompatActivity() {
         switchMirror = findViewById(R.id.switch_mirror)
         switchDecor = findViewById(R.id.switch_decor)
 
+        txtVpnStatus = findViewById(R.id.txt_vpn_status)
+        txtVpnError = findViewById(R.id.txt_vpn_error)
+        editVirtualIp = findViewById(R.id.edit_virtual_ip)
+        btnToggleVpn = findViewById(R.id.btn_toggle_vpn)
+
+        txtTlsStatus = findViewById(R.id.txt_tls_status)
+        editTlsDomain = findViewById(R.id.edit_tls_domain)
+        editTlsPort = findViewById(R.id.edit_tls_port)
+        editTlsPassword = findViewById(R.id.edit_tls_password)
+        btnImportCert = findViewById(R.id.btn_import_cert)
+        btnClearCert = findViewById(R.id.btn_clear_cert)
+
         val adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
@@ -100,9 +157,25 @@ class MainActivity : AppCompatActivity() {
         )
         spinnerPreset.adapter = adapter
 
+        // Restore persisted Phase 3 settings
+        editVirtualIp.setText(TlsCertManager.getVirtualIp(this))
+        editTlsDomain.setText(TlsCertManager.getTlsDomain(this))
+        editTlsPort.setText(TlsCertManager.getTlsPort(this).toString())
+        editTlsPassword.setText(TlsCertManager.getTlsPassword(this))
+
         btnGrantShizuku.setOnClickListener { requestShizukuPermission() }
         btnCopyUrl.setOnClickListener { copyPrimaryUrl() }
-        btnToggleServer.setOnClickListener { onToggleClicked() }
+        btnToggleServer.setOnClickListener { onToggleServerClicked() }
+        btnToggleVpn.setOnClickListener { onToggleVpnClicked() }
+        btnImportCert.setOnClickListener {
+            certPickerLauncher.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*"))
+        }
+        btnClearCert.setOnClickListener {
+            TlsCertManager.deleteCert(this)
+            updateTlsUi()
+            renderUrls()
+            Toast.makeText(this, "HTTPS 인증서를 삭제했습니다.", Toast.LENGTH_SHORT).show()
+        }
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
@@ -117,8 +190,15 @@ class MainActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                TesdeckForegroundService.state.collect { state ->
-                    renderServiceState(state)
+                launch {
+                    TesdeckForegroundService.state.collect { state ->
+                        renderServiceState(state)
+                    }
+                }
+                launch {
+                    TesdeckVpnService.state.collect { vpn ->
+                        renderVpnState(vpn)
+                    }
                 }
             }
         }
@@ -127,7 +207,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateShizukuUi()
-        renderUrls(TesdeckForegroundService.state.value.port)
+        updateTlsUi()
+        renderUrls()
     }
 
     override fun onDestroy() {
@@ -165,6 +246,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateTlsUi() {
+        val summary = TlsCertManager.inspectInstalledCert(this)
+        if (summary.installed) {
+            txtTlsStatus.text = "인증서 활성: ${summary.subject} (만료: ${summary.expiresAt})"
+            txtTlsStatus.setTextColor(0xFF22C55E.toInt())
+            btnClearCert.visibility = View.VISIBLE
+        } else {
+            txtTlsStatus.text = "미설정 — 무설정 HTTP (WASM) 모드로 동작"
+            txtTlsStatus.setTextColor(0xFF98A2B3.toInt())
+            btnClearCert.visibility = View.GONE
+        }
+    }
+
     private fun requestShizukuPermission() {
         try {
             if (!Shizuku.pingBinder()) {
@@ -177,7 +271,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun onToggleClicked() {
+    private fun onToggleVpnClicked() {
+        val current = TesdeckVpnService.state.value
+        if (current.active) {
+            TesdeckVpnService.stop(this)
+            return
+        }
+        val ip = editVirtualIp.text.toString().trim().ifEmpty { TesdeckVpnService.DEFAULT_VIRTUAL_IP }
+        if (!TesdeckVpnService.isValidPublicStyleIpv4(ip)) {
+            Toast.makeText(
+                this,
+                "사설 IP(10/172.16/192.168)가 아닌 주소(예: 7.7.7.7)를 입력해 주세요.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        TlsCertManager.saveVirtualIp(this, ip)
+        pendingVpnIp = ip
+
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            vpnConsentLauncher.launch(prepareIntent)
+        } else {
+            TesdeckVpnService.start(this, ip)
+        }
+    }
+
+    private fun onToggleServerClicked() {
         val current = TesdeckForegroundService.state.value
         if (current.running || current.starting) {
             TesdeckForegroundService.stop(this)
@@ -196,8 +316,14 @@ class MainActivity : AppCompatActivity() {
 
         val preset = presets.getOrElse(spinnerPreset.selectedItemPosition) { presets[0] }
         val port = editPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8080
+        val tlsPort = editTlsPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8443
+        val domain = editTlsDomain.text.toString().trim()
+        val pass = editTlsPassword.text.toString()
+        TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass)
+
         val cfg = TesdeckForegroundService.ServerConfig(
             port = port,
+            tlsPort = tlsPort,
             width = preset.width,
             height = preset.height,
             dpi = preset.dpi,
@@ -233,18 +359,67 @@ class MainActivity : AppCompatActivity() {
             else -> "tesdeck 시작"
         }
         btnToggleServer.isEnabled = !state.starting
-        renderUrls(state.port)
+        renderUrls()
     }
 
-    private fun renderUrls(port: Int) {
-        val endpoints = NetworkUtils.discoverIpv4Endpoints()
+    private fun renderVpnState(vpn: TesdeckVpnService.VpnState) {
+        if (vpn.active) {
+            txtVpnStatus.text = "활성화됨 (${vpn.virtualIp}/32 → 로컬 서버)"
+            txtVpnStatus.setTextColor(0xFF22C55E.toInt())
+            btnToggleVpn.text = "로컬 VPN 끄기"
+            editVirtualIp.isEnabled = false
+        } else {
+            txtVpnStatus.text = "꺼짐 (테슬라 핫스팟 실차 접속 시 켜세요)"
+            txtVpnStatus.setTextColor(0xFF98A2B3.toInt())
+            btnToggleVpn.text = "로컬 VPN 켜기"
+            editVirtualIp.isEnabled = true
+        }
+        if (vpn.error != null) {
+            txtVpnError.visibility = View.VISIBLE
+            txtVpnError.text = vpn.error
+        } else {
+            txtVpnError.visibility = View.GONE
+        }
+        renderUrls()
+    }
+
+    private fun renderUrls() {
+        val srv = TesdeckForegroundService.state.value
+        val vpn = TesdeckVpnService.state.value
+        val port = srv.port
+        val tlsPort = if (srv.tlsActive) srv.tlsPort else TlsCertManager.getTlsPort(this)
+        val domain = TlsCertManager.getTlsDomain(this)
+        val hasCert = TlsCertManager.readCertBytes(this) != null
+
         val lines = mutableListOf<String>()
+        var preferred: String? = null
+
+        if (vpn.active) {
+            if (hasCert && domain.isNotBlank()) {
+                val u = "https://$domain:$tlsPort"
+                lines.add("Tesla HTTPS (WebCodecs): $u")
+                preferred = u
+            }
+            val httpTesla = "http://${vpn.virtualIp}:$port"
+            lines.add("Tesla HTTP (WASM): $httpTesla")
+            if (preferred == null) preferred = httpTesla
+        }
+
+        val endpoints = NetworkUtils.discoverIpv4Endpoints()
         for (ep in endpoints) {
-            lines.add("${ep.label}: http://${ep.ip}:$port")
+            if (vpn.active && ep.ip == vpn.virtualIp) continue
+            val u = "http://${ep.ip}:$port"
+            lines.add("${ep.label}: $u")
+            if (preferred == null) preferred = u
+        }
+
+        if (srv.tlsActive && domain.isNotBlank() && !vpn.active) {
+            lines.add("HTTPS (TLS): https://$domain:$tlsPort")
         }
         lines.add("ADB Local: http://localhost:$port")
+
         txtUrls.text = lines.joinToString("\n")
-        primaryCopyUrl = endpoints.firstOrNull()?.let { "http://${it.ip}:$port" } ?: "http://localhost:$port"
+        primaryCopyUrl = preferred ?: "http://localhost:$port"
     }
 
     private fun copyPrimaryUrl() {

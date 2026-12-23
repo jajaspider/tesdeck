@@ -21,6 +21,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class TesdeckEngine implements WebServer.ControlHandler {
     public static final class Config {
         public int port = 8080;
+        public int tlsPort = 8443;
+        public byte[] tlsPkcs12Bytes = null;
+        public String tlsPassword = "";
         public int width = 1280;
         public int height = 800;
         public int dpi = 240;
@@ -74,7 +77,11 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
 
         startPipeline(cfg.width, cfg.height, cfg.dpi, cfg.fps, cfg.bitrate, cfg.mirrorMode, cfg.showSystemDecorations);
 
-        webServer = new WebServer(this.port, cfg.assetProvider, this);
+        WebServer.TlsConfig tlsCfg = null;
+        if (cfg.tlsPkcs12Bytes != null && cfg.tlsPkcs12Bytes.length > 0 && cfg.tlsPort > 0) {
+            tlsCfg = new WebServer.TlsConfig(cfg.tlsPort, cfg.tlsPkcs12Bytes, cfg.tlsPassword);
+        }
+        webServer = new WebServer(this.port, cfg.assetProvider, this, tlsCfg);
         webServer.start();
         running.set(true);
 
@@ -414,6 +421,8 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
         try {
             obj.put("running", running.get());
             obj.put("port", port);
+            obj.put("tlsActive", webServer != null && webServer.isTlsActive());
+            obj.put("tlsPort", webServer != null ? webServer.getTlsPort() : 0);
             obj.put("clients", webServer != null ? webServer.getClientCount() : 0);
             obj.put("model", Build.MODEL);
             obj.put("manufacturer", Build.MANUFACTURER);
