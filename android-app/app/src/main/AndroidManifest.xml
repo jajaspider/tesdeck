@@ -31,7 +31,16 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Local virtual display H.264 streaming server hosted via Shizuku" />
+                android:value="Local virtual display H.264 streaming server hosted via built-in ADB or Shizuku" />
+        </service>
+
+        <service
+            android:name=".AdbPairingService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Local Android Wireless Debugging mDNS pairing listener" />
         </service>
 
         <service

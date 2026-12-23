@@ -28,7 +28,7 @@
             android:textColor="#98A2B3"
             android:textSize="13sp" />
 
-        <!-- Shizuku Status Card -->
+        <!-- Built-in Wireless ADB & Developer Options Wizard Card (No Shizuku required) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -40,25 +40,138 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Shizuku 권한 상태"
+                android:text="권한 설정 (내장 무선 ADB · 별도 앱 불필요)"
                 android:textColor="#98A2B3"
                 android:textSize="12sp" />
 
             <TextView
-                android:id="@+id/txt_shizuku_status"
-                android:layout_width="wrap_content"
+                android:id="@+id/txt_privilege_status"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="4dp"
-                android:text="확인 중..."
+                android:text="권한 상태 확인 중..."
                 android:textColor="#F3F5FA"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
-            <Button
-                android:id="@+id/btn_grant_shizuku"
-                android:layout_width="wrap_content"
+            <!-- 3-step live auto-detection checklist -->
+            <LinearLayout
+                android:id="@+id/layout_adb_wizard"
+                android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
+                android:orientation="vertical">
+
+                <TextView
+                    android:id="@+id/txt_step_dev"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="1. 개발자 옵션: 확인 중..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/txt_step_dev_hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="   → 설정 › 휴대전화 정보 › 소프트웨어 정보 › 빌드번호 7번 연속 탭"
+                    android:textColor="#64748B"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+
+                <TextView
+                    android:id="@+id/txt_step_wireless"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="2. 무선 디버깅: 확인 중..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/txt_step_pair"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="3. 기기 페어링: 확인 중..."
+                    android:textColor="#CBD5E1"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/txt_pairing_live"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:textColor="#60A5FA"
+                    android:textSize="12sp"
+                    android:visibility="gone" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_open_settings_step"
+                        style="@style/Widget.Material3.Button.TonalButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:layout_weight="1"
+                        android:text="개발자 옵션 열기" />
+
+                    <Button
+                        android:id="@+id/btn_start_pairing"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="무선 페어링 시작" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btn_manual_pair"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="포트/코드 직접 입력"
+                        android:textColor="#93C5FD"
+                        android:textSize="12sp" />
+
+                    <Button
+                        android:id="@+id/btn_test_adb"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="연결 재확인"
+                        android:textColor="#98A2B3"
+                        android:textSize="12sp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Optional Shizuku compatibility badge (only shown if Shizuku is running) -->
+            <TextView
+                android:id="@+id/txt_shizuku_status"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:textColor="#64748B"
+                android:textSize="12sp"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btn_grant_shizuku"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
                 android:text="Shizuku 권한 허용"
                 android:visibility="gone" />
         </LinearLayout>

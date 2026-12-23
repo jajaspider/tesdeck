@@ -33,6 +33,8 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
         public boolean showSystemDecorations = false;
         public String initialLaunchPackage = null;
         public WebServer.StaticAssetProvider assetProvider = null;
+        public String controlToken = "";
+        public Runnable onShutdownCallback = null;
     }
 
     private int port = 8080;
@@ -53,6 +55,7 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
     private final Object pipelineLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile long lastWakeMs = 0L;
+    private volatile Runnable onShutdownCallback;
 
     public TesdeckEngine() {
         FakeContext.get();
@@ -73,6 +76,7 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
 
         try {
             this.port = cfg.port;
+            this.onShutdownCallback = cfg.onShutdownCallback;
             controlExecutor = Executors.newSingleThreadExecutor();
             keepAwakeExecutor = Executors.newSingleThreadScheduledExecutor();
 
@@ -82,7 +86,7 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
             if (cfg.tlsPkcs12Bytes != null && cfg.tlsPkcs12Bytes.length > 0 && cfg.tlsPort > 0) {
                 tlsCfg = new WebServer.TlsConfig(cfg.tlsPort, cfg.tlsPkcs12Bytes, cfg.tlsPassword);
             }
-            webServer = new WebServer(this.port, cfg.assetProvider, this, tlsCfg);
+            webServer = new WebServer(this.port, cfg.assetProvider, this, tlsCfg, cfg.controlToken);
             webServer.start();
             running.set(true);
         } catch (Throwable t) {
@@ -454,5 +458,15 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
     @Override
     public byte[] getAppIconPng(String packageName) {
         return inputController.getAppIconPng(packageName);
+    }
+
+    @Override
+    public void onShutdownRequested() {
+        System.out.println("[tesdeck] Loopback shutdown requested");
+        stop();
+        Runnable cb = onShutdownCallback;
+        if (cb != null) {
+            cb.run();
+        }
     }
 }

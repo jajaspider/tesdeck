@@ -4,18 +4,26 @@ import android.Manifest
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.InputType
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -46,8 +54,22 @@ class MainActivity : AppCompatActivity() {
         Preset("MCU2 Eco (1024×640 · 180dpi · 15fps · 1.5Mbps)", 1024, 640, 180, 15, 1_500_000)
     )
 
+    // Built-in Wireless ADB & Developer Options Wizard controls
+    private lateinit var txtPrivilegeStatus: TextView
+    private lateinit var layoutAdbWizard: LinearLayout
+    private lateinit var txtStepDev: TextView
+    private lateinit var txtStepDevHint: TextView
+    private lateinit var txtStepWireless: TextView
+    private lateinit var txtStepPair: TextView
+    private lateinit var txtPairingLive: TextView
+    private lateinit var btnOpenSettingsStep: Button
+    private lateinit var btnStartPairing: Button
+    private lateinit var btnManualPair: Button
+    private lateinit var btnTestAdb: Button
     private lateinit var txtShizukuStatus: TextView
     private lateinit var btnGrantShizuku: Button
+
+    // Server status & controls
     private lateinit var txtServerStatus: TextView
     private lateinit var txtUrls: TextView
     private lateinit var btnCopyUrl: Button
@@ -77,11 +99,19 @@ class MainActivity : AppCompatActivity() {
 
     private var primaryCopyUrl: String = "http://localhost:8080"
     private var pendingVpnIp: String = TesdeckVpnService.DEFAULT_VIRTUAL_IP
+    @Volatile
+    private var builtinAdbConnected: Boolean = false
+
+    private val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            refreshPrivilegeUi(probeAdb = true)
+        }
+    }
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         if (requestCode == SHIZUKU_REQ_CODE) {
             runOnUiThread {
-                updateShizukuUi()
+                refreshPrivilegeUi(probeAdb = false)
                 if (grantResult == PackageManager.PERMISSION_GRANTED) {
                     Toast.makeText(this, "Shizuku 권한이 허용되었습니다.", Toast.LENGTH_SHORT).show()
                 }
@@ -90,11 +120,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { updateShizukuUi() }
+        runOnUiThread { refreshPrivilegeUi(probeAdb = false) }
     }
 
     private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { updateShizukuUi() }
+        runOnUiThread { refreshPrivilegeUi(probeAdb = false) }
     }
 
     private val notifPermissionLauncher = registerForActivityResult(
@@ -125,7 +155,11 @@ class MainActivity : AppCompatActivity() {
             TlsCertManager.saveTlsSettings(this, domain, tlsPort, pass, certUrl, certToken)
             updateTlsUi()
             renderUrls()
-            Toast.makeText(this, "인증서 등록 완료 (만료: ${summary.expiresAt}, ${summary.daysRemaining}일 남음)", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "인증서 등록 완료 (만료: ${summary.expiresAt}, ${summary.daysRemaining}일 남음)",
+                Toast.LENGTH_LONG
+            ).show()
         } catch (t: Throwable) {
             Toast.makeText(this, "인증서 로드 실패: ${t.message}", Toast.LENGTH_LONG).show()
         }
@@ -135,8 +169,20 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        txtPrivilegeStatus = findViewById(R.id.txt_privilege_status)
+        layoutAdbWizard = findViewById(R.id.layout_adb_wizard)
+        txtStepDev = findViewById(R.id.txt_step_dev)
+        txtStepDevHint = findViewById(R.id.txt_step_dev_hint)
+        txtStepWireless = findViewById(R.id.txt_step_wireless)
+        txtStepPair = findViewById(R.id.txt_step_pair)
+        txtPairingLive = findViewById(R.id.txt_pairing_live)
+        btnOpenSettingsStep = findViewById(R.id.btn_open_settings_step)
+        btnStartPairing = findViewById(R.id.btn_start_pairing)
+        btnManualPair = findViewById(R.id.btn_manual_pair)
+        btnTestAdb = findViewById(R.id.btn_test_adb)
         txtShizukuStatus = findViewById(R.id.txt_shizuku_status)
         btnGrantShizuku = findViewById(R.id.btn_grant_shizuku)
+
         txtServerStatus = findViewById(R.id.txt_server_status)
         txtUrls = findViewById(R.id.txt_urls)
         btnCopyUrl = findViewById(R.id.btn_copy_url)
@@ -177,7 +223,12 @@ class MainActivity : AppCompatActivity() {
         editTlsPort.setText(TlsCertManager.getTlsPort(this).toString())
         editTlsPassword.setText(TlsCertManager.getTlsPassword(this))
 
+        btnOpenSettingsStep.setOnClickListener { openAppropriateSettingsScreen() }
+        btnStartPairing.setOnClickListener { onStartPairingClicked() }
+        btnManualPair.setOnClickListener { showManualPairDialog() }
+        btnTestAdb.setOnClickListener { probeBuiltinAdb(showToast = true) }
         btnGrantShizuku.setOnClickListener { requestShizukuPermission() }
+
         btnCopyUrl.setOnClickListener { copyPrimaryUrl() }
         btnToggleServer.setOnClickListener { onToggleServerClicked() }
         btnToggleVpn.setOnClickListener { onToggleVpnClicked() }
@@ -190,6 +241,20 @@ class MainActivity : AppCompatActivity() {
             updateTlsUi()
             renderUrls()
             Toast.makeText(this, "HTTPS 인증서를 삭제했습니다.", Toast.LENGTH_SHORT).show()
+        }
+
+        try {
+            contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+                false,
+                settingsObserver
+            )
+            contentResolver.registerContentObserver(
+                Settings.Global.getUriFor("adb_wifi_enabled"),
+                false,
+                settingsObserver
+            )
+        } catch (_: Throwable) {
         }
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
@@ -215,8 +280,19 @@ class MainActivity : AppCompatActivity() {
                         renderVpnState(vpn)
                     }
                 }
+                launch {
+                    AdbPairingService.state.collect { pairing ->
+                        renderPairingState(pairing)
+                    }
+                }
             }
         }
+
+        // Reconcile if detached ADB daemon is already running on loopback
+        lifecycleScope.launch(Dispatchers.IO) {
+            TesdeckForegroundService.syncRunningDaemonState(applicationContext)
+        }
+
         // Check remote TLS certificate expiry on startup and auto-renew if needed
         if (TlsCertManager.getTlsCertUrl(this).isNotBlank()) {
             triggerRemoteCertSync(force = false)
@@ -225,9 +301,239 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        updateShizukuUi()
+        refreshPrivilegeUi(probeAdb = true)
         updateTlsUi()
         renderUrls()
+    }
+
+    override fun onDestroy() {
+        try {
+            contentResolver.unregisterContentObserver(settingsObserver)
+        } catch (_: Throwable) {
+        }
+        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
+        Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
+        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
+        super.onDestroy()
+    }
+
+    private fun refreshPrivilegeUi(probeAdb: Boolean) {
+        val devEnabled = TesdeckAdbManager.isDeveloperOptionsEnabled(this)
+        val wirelessEnabled = TesdeckAdbManager.isWirelessDebuggingEnabled(this)
+        val pairedBefore = TesdeckAdbManager.isPairedBefore(this)
+
+        val shizukuAlive = try {
+            Shizuku.pingBinder()
+        } catch (_: Throwable) {
+            false
+        }
+        val shizukuGranted = shizukuAlive && try {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
+        }
+
+        txtStepDev.text = if (devEnabled) "1. 개발자 옵션: ✅ 켜짐" else "1. 개발자 옵션: ⬜ 미활성"
+        txtStepDev.setTextColor(if (devEnabled) 0xFF22C55E.toInt() else 0xFFF59E0B.toInt())
+        txtStepDevHint.visibility = if (devEnabled) View.GONE else View.VISIBLE
+
+        txtStepWireless.text = if (wirelessEnabled) {
+            "2. 무선 디버깅: ✅ 켜짐"
+        } else {
+            "2. 무선 디버깅: ⬜ 꺼짐 (Wi-Fi 연결 후 켜기)"
+        }
+        txtStepWireless.setTextColor(if (wirelessEnabled) 0xFF22C55E.toInt() else 0xFFCBD5E1.toInt())
+
+        txtStepPair.text = when {
+            builtinAdbConnected -> "3. 기기 페어링: ✅ 연결됨 (내장 무선 ADB)"
+            pairedBefore -> "3. 기기 페어링: ✅ 페어링 기록 있음 (자동 연결 대기)"
+            else -> "3. 기기 페어링: ⬜ 최초 1회 6자리 코드 입력 필요"
+        }
+        txtStepPair.setTextColor(if (builtinAdbConnected || pairedBefore) 0xFF22C55E.toInt() else 0xFFCBD5E1.toInt())
+
+        btnOpenSettingsStep.text = if (devEnabled) "개발자 옵션 열기" else "휴대전화 정보 열기"
+        btnStartPairing.isEnabled = devEnabled
+
+        when {
+            builtinAdbConnected -> {
+                txtPrivilegeStatus.text = "준비 완료 — 내장 무선 ADB 연결됨 (Shizuku 불필요)"
+                txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
+            }
+            shizukuGranted -> {
+                txtPrivilegeStatus.text = "준비 완료 — Shizuku 호환 모드 연결됨"
+                txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
+            }
+            devEnabled && wirelessEnabled && pairedBefore -> {
+                txtPrivilegeStatus.text = "내장 무선 ADB 자동 연결 가능 — 'tesdeck 시작'을 눌러주세요"
+                txtPrivilegeStatus.setTextColor(0xFF60A5FA.toInt())
+            }
+            !devEnabled -> {
+                txtPrivilegeStatus.text = "1단계: 개발자 옵션을 먼저 켜주세요"
+                txtPrivilegeStatus.setTextColor(0xFFF59E0B.toInt())
+            }
+            !wirelessEnabled -> {
+                txtPrivilegeStatus.text = "2단계: 개발자 옵션에서 '무선 디버깅'을 켜주세요"
+                txtPrivilegeStatus.setTextColor(0xFFF59E0B.toInt())
+            }
+            else -> {
+                txtPrivilegeStatus.text = "3단계: '무선 페어링 시작'으로 최초 1회 페어링해 주세요"
+                txtPrivilegeStatus.setTextColor(0xFF60A5FA.toInt())
+            }
+        }
+
+        // Only surface Shizuku controls if Shizuku is actually running on the device
+        if (shizukuAlive) {
+            txtShizukuStatus.visibility = View.VISIBLE
+            if (shizukuGranted) {
+                txtShizukuStatus.text = "• Shizuku 호환 모드 감지됨 (권한 허용됨)"
+                txtShizukuStatus.setTextColor(0xFF22C55E.toInt())
+                btnGrantShizuku.visibility = View.GONE
+            } else {
+                txtShizukuStatus.text = "• Shizuku 실행 중 — 호환 모드 사용 시 권한 허용"
+                txtShizukuStatus.setTextColor(0xFF60A5FA.toInt())
+                btnGrantShizuku.visibility = View.VISIBLE
+            }
+        } else {
+            txtShizukuStatus.visibility = View.GONE
+            btnGrantShizuku.visibility = View.GONE
+        }
+
+        if (probeAdb && (wirelessEnabled || pairedBefore)) {
+            probeBuiltinAdb(showToast = false)
+        }
+    }
+
+    private fun probeBuiltinAdb(showToast: Boolean) {
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    TesdeckAdbManager.ensureConnected(applicationContext, 2500L)
+                } catch (t: Throwable) {
+                    android.util.Log.w("tesdeck", "probeBuiltinAdb failed", t)
+                    false
+                }
+            }
+            builtinAdbConnected = ok
+            refreshPrivilegeUi(probeAdb = false)
+            if (showToast) {
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) "내장 무선 ADB 연결 확인됨!" else "무선 ADB 미연결 — 무선 디버깅 ON 및 페어링을 확인해 주세요.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+    }
+
+    private fun openAppropriateSettingsScreen() {
+        val devEnabled = TesdeckAdbManager.isDeveloperOptionsEnabled(this)
+        val intent = if (devEnabled) {
+            Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)
+        } else {
+            Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)
+        }
+        try {
+            startActivity(intent)
+        } catch (_: Throwable) {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+        }
+    }
+
+    private fun onStartPairingClicked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            Toast.makeText(this, "페어링 코드 입력 알림을 위해 알림 권한을 허용해 주세요.", Toast.LENGTH_LONG).show()
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        AdbPairingService.start(this)
+        Toast.makeText(
+            this,
+            "개발자 옵션 → 무선 디버깅 → '페어링 코드로 기기 페어링'을 누르면 상단 알림에 입력창이 뜹니다.",
+            Toast.LENGTH_LONG
+        ).show()
+        openAppropriateSettingsScreen()
+    }
+
+    private fun renderPairingState(pairing: AdbPairingService.PairingState) {
+        when {
+            pairing.pairedSuccess -> {
+                txtPairingLive.visibility = View.VISIBLE
+                txtPairingLive.text = "✅ ${pairing.statusMessage}"
+                txtPairingLive.setTextColor(0xFF22C55E.toInt())
+                probeBuiltinAdb(showToast = false)
+            }
+            pairing.lastError != null -> {
+                txtPairingLive.visibility = View.VISIBLE
+                txtPairingLive.text = "⚠️ ${pairing.lastError}"
+                txtPairingLive.setTextColor(0xFFEF4444.toInt())
+            }
+            pairing.active -> {
+                txtPairingLive.visibility = View.VISIBLE
+                txtPairingLive.text = "🔎 ${pairing.statusMessage}"
+                txtPairingLive.setTextColor(0xFF60A5FA.toInt())
+            }
+            else -> {
+                txtPairingLive.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun showManualPairDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val editPairPort = EditText(this).apply {
+            hint = "페어링 포트 (예: 37123)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            val discovered = AdbPairingService.state.value.discoveredPort
+            if (discovered > 0) setText(discovered.toString())
+        }
+        val editPairCode = EditText(this).apply {
+            hint = "6자리 페어링 코드"
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        container.addView(editPairPort)
+        container.addView(editPairCode)
+
+        AlertDialog.Builder(this)
+            .setTitle("무선 디버깅 수동 페어링")
+            .setMessage("설정 › 개발자 옵션 › 무선 디버깅 › '페어링 코드로 기기 페어링'에 표시된 포트와 6자리 코드를 입력하세요.")
+            .setView(container)
+            .setPositiveButton("페어링") { _, _ ->
+                val port = editPairPort.text.toString().trim().toIntOrNull()
+                val code = editPairCode.text.toString().trim()
+                if (port == null || port !in 1..65535 || code.length < 6) {
+                    Toast.makeText(this, "포트 번호와 6자리 코드를 정확히 입력해 주세요.", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                val host = AdbPairingService.state.value.discoveredHost.ifBlank { "127.0.0.1" }
+                lifecycleScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val ok = TesdeckAdbManager.pairDevice(applicationContext, host, port, code)
+                            if (ok) TesdeckAdbManager.ensureConnected(applicationContext, 3000L)
+                            ok
+                        }
+                    }
+                    result.onSuccess { ok ->
+                        if (ok) {
+                            AdbPairingService.stop(this@MainActivity)
+                            probeBuiltinAdb(showToast = false)
+                            Toast.makeText(this@MainActivity, "페어링 성공! 이제 tesdeck을 시작할 수 있습니다.", Toast.LENGTH_LONG).show()
+                        } else {
+                            Toast.makeText(this@MainActivity, "페어링 실패 — 코드와 포트를 다시 확인해 주세요.", Toast.LENGTH_LONG).show()
+                        }
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, "페어링 오류: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun saveTlsInputsFromUi() {
@@ -283,41 +589,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onDestroy() {
-        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
-        Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
-        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
-        super.onDestroy()
-    }
-
-    private fun updateShizukuUi() {
-        val alive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
-        if (!alive) {
-            txtShizukuStatus.text = "미연결 — Shizuku 앱을 먼저 실행해 주세요"
-            txtShizukuStatus.setTextColor(0xFFF59E0B.toInt())
-            btnGrantShizuku.visibility = View.GONE
-            return
-        }
-        val granted = try {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
-        }
-        if (granted) {
-            txtShizukuStatus.text = "연결됨 (UID 2000 권한 허용)"
-            txtShizukuStatus.setTextColor(0xFF22C55E.toInt())
-            btnGrantShizuku.visibility = View.GONE
-        } else {
-            txtShizukuStatus.text = "Shizuku 실행 중 — 권한 승인 필요"
-            txtShizukuStatus.setTextColor(0xFF60A5FA.toInt())
-            btnGrantShizuku.visibility = View.VISIBLE
-        }
-    }
-
     private fun updateTlsUi() {
         val summary = TlsCertManager.inspectInstalledCert(this)
         if (summary.installed) {
@@ -350,7 +621,7 @@ class MainActivity : AppCompatActivity() {
     private fun requestShizukuPermission() {
         try {
             if (!Shizuku.pingBinder()) {
-                Toast.makeText(this, "Shizuku 앱에서 먼저 서비스를 시작해 주세요.", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Shizuku가 실행 중이 아닙니다.", Toast.LENGTH_SHORT).show()
                 return
             }
             Shizuku.requestPermission(SHIZUKU_REQ_CODE)
@@ -389,16 +660,6 @@ class MainActivity : AppCompatActivity() {
         val current = TesdeckForegroundService.state.value
         if (current.running || current.starting) {
             TesdeckForegroundService.stop(this)
-            return
-        }
-
-        if (!Shizuku.pingBinder()) {
-            Toast.makeText(this, "Shizuku가 실행 중이 아닙니다.", Toast.LENGTH_LONG).show()
-            updateShizukuUi()
-            return
-        }
-        if (Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED) {
-            requestShizukuPermission()
             return
         }
 

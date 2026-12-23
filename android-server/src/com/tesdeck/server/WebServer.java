@@ -50,6 +50,7 @@ public final class WebServer {
         void onTextMessage(WsClient client, String text);
         JSONObject getServerInfo();
         byte[] getAppIconPng(String packageName);
+        default void onShutdownRequested() {}
     }
 
     public static final class TlsConfig {
@@ -68,6 +69,7 @@ public final class WebServer {
     private final StaticAssetProvider assetProvider;
     private final ControlHandler handler;
     private final TlsConfig tlsConfig;
+    private final String controlToken;
 
     private ServerSocket serverSocket;
     private SSLServerSocket tlsServerSocket;
@@ -77,18 +79,23 @@ public final class WebServer {
     private final ExecutorService executor = Executors.newCachedThreadPool();
 
     public WebServer(int port, File webRoot, ControlHandler handler) {
-        this(port, fileAssetProvider(webRoot), handler, null);
+        this(port, fileAssetProvider(webRoot), handler, null, "");
     }
 
     public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler) {
-        this(port, assetProvider, handler, null);
+        this(port, assetProvider, handler, null, "");
     }
 
     public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler, TlsConfig tlsConfig) {
+        this(port, assetProvider, handler, tlsConfig, "");
+    }
+
+    public WebServer(int port, StaticAssetProvider assetProvider, ControlHandler handler, TlsConfig tlsConfig, String controlToken) {
         this.port = port;
         this.assetProvider = assetProvider;
         this.handler = handler;
         this.tlsConfig = tlsConfig;
+        this.controlToken = controlToken != null ? controlToken : "";
     }
 
     public static StaticAssetProvider fileAssetProvider(File webRoot) {
@@ -286,6 +293,26 @@ public final class WebServer {
                 byte[] body = handler.getServerInfo().toString().getBytes(StandardCharsets.UTF_8);
                 sendHttp(out, 200, "OK", "application/json; charset=utf-8", body, "no-cache");
                 socket.close();
+                return;
+            }
+
+            if ("POST".equalsIgnoreCase(method) && "/api/shutdown".equals(path)) {
+                String hdrToken = headers.get("x-tesdeck-control");
+                boolean isLoopback = socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress();
+                boolean tokenOk = !controlToken.isEmpty() && hdrToken != null
+                        && MessageDigest.isEqual(
+                                controlToken.getBytes(StandardCharsets.UTF_8),
+                                hdrToken.getBytes(StandardCharsets.UTF_8)
+                        );
+                if (isLoopback && tokenOk) {
+                    byte[] okBody = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+                    sendHttp(out, 200, "OK", "application/json; charset=utf-8", okBody, "no-cache");
+                    socket.close();
+                    executor.submit(handler::onShutdownRequested);
+                } else {
+                    sendHttp(out, 403, "Forbidden", "text/plain", new byte[0], "no-cache");
+                    socket.close();
+                }
                 return;
             }
 

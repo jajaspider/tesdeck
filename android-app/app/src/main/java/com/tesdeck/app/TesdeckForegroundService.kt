@@ -9,6 +9,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -16,9 +17,16 @@ import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 import rikka.shizuku.Shizuku
 
 class TesdeckForegroundService : Service() {
+
+    enum class EngineBackend {
+        NONE,
+        BUILTIN_ADB,
+        SHIZUKU
+    }
 
     data class ServerConfig(
         val port: Int = 8080,
@@ -35,6 +43,7 @@ class TesdeckForegroundService : Service() {
     data class ServiceState(
         val running: Boolean = false,
         val starting: Boolean = false,
+        val backend: EngineBackend = EngineBackend.NONE,
         val statusMessage: String = "중지됨",
         val port: Int = 8080,
         val tlsActive: Boolean = false,
@@ -85,11 +94,44 @@ class TesdeckForegroundService : Service() {
             }
             context.startService(intent)
         }
+
+        /**
+         * Reconciles UI state if a detached built-in ADB daemon is already running on loopback
+         * (e.g., after app UI process restart while driving).
+         */
+        fun syncRunningDaemonState(context: Context, port: Int = TesdeckAdbManager.getActivePort(context)) {
+            if (_state.value.running || _state.value.starting) return
+            val infoJson = TesdeckAdbManager.queryLoopbackInfo(port) ?: return
+            try {
+                val obj = JSONObject(infoJson)
+                if (!obj.optBoolean("running", false)) return
+                val tlsActive = obj.optBoolean("tlsActive", false)
+                val tlsPort = obj.optInt("tlsPort", 0)
+                val w = obj.optInt("width", 1600)
+                val h = obj.optInt("height", 1000)
+                val fps = obj.optInt("fps", 30)
+                val modeTag = if (tlsActive) "HTTP+HTTPS(TLS)" else "HTTP"
+                _state.value = ServiceState(
+                    running = true,
+                    starting = false,
+                    backend = EngineBackend.BUILTIN_ADB,
+                    port = obj.optInt("port", port),
+                    tlsActive = tlsActive,
+                    tlsPort = tlsPort,
+                    statusMessage = "실행 중 · 내장 ADB · $modeTag (${w}×${h} @${fps}fps)",
+                    infoJson = infoJson,
+                    lastError = null
+                )
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private var remoteService: ITesdeckService? = null
     private var pendingConfig: ServerConfig? = null
     private var boundToShizuku = false
+    private var activeBackend: EngineBackend = EngineBackend.NONE
+    private var activePort: Int = 8080
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(packageName, TesdeckUserService::class.java.name))
@@ -116,12 +158,15 @@ class TesdeckForegroundService : Service() {
         override fun onServiceDisconnected(name: ComponentName?) {
             remoteService = null
             boundToShizuku = false
-            _state.value = ServiceState(
-                running = false,
-                starting = false,
-                statusMessage = "Shizuku 서비스 연결 해제됨"
-            )
-            stopSelf()
+            if (activeBackend == EngineBackend.SHIZUKU) {
+                activeBackend = EngineBackend.NONE
+                _state.value = ServiceState(
+                    running = false,
+                    starting = false,
+                    statusMessage = "Shizuku 서비스 연결 해제됨"
+                )
+                stopSelf()
+            }
         }
     }
 
@@ -150,28 +195,86 @@ class TesdeckForegroundService : Service() {
                     decor = intent.getBooleanExtra(EXTRA_DECOR, false)
                 )
                 pendingConfig = cfg
+                activePort = cfg.port
                 startForegroundCompat(buildNotification("tesdeck 시작 중...", cfg.port, false, 0))
                 _state.value = ServiceState(
                     running = false,
                     starting = true,
                     port = cfg.port,
-                    statusMessage = "Shizuku 권한 프로세스 바인딩 중..."
+                    statusMessage = "권한 백엔드 연결 중 (내장 무선 ADB)..."
                 )
-                bindOrStart(cfg)
+                startWithBestBackend(cfg)
             }
         }
         return START_STICKY
     }
 
-    private fun bindOrStart(cfg: ServerConfig) {
-        if (!Shizuku.pingBinder()) {
-            fail("Shizuku가 실행 중이 아닙니다. Shizuku 앱에서 먼저 서비스를 시작해 주세요.")
-            return
+    private fun isShizukuReady(): Boolean {
+        return try {
+            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        } catch (_: Throwable) {
+            false
         }
-        if (Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            fail("Shizuku 권한이 허용되지 않았습니다.")
-            return
-        }
+    }
+
+    /**
+     * Prefers built-in Wireless ADB (zero external apps needed).
+     * Automatically falls back to Shizuku if built-in ADB is unavailable and Shizuku is granted.
+     */
+    private fun startWithBestBackend(cfg: ServerConfig) {
+        Thread {
+            try {
+                // Best-effort remote TLS cert sync before launching engine
+                try {
+                    TlsCertManager.syncRemoteCert(applicationContext, force = false)
+                } catch (_: Throwable) {
+                }
+
+                val certBytes = TlsCertManager.readCertBytes(applicationContext)
+                val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
+
+                // 1) Try built-in Wireless ADB first (no Shizuku required!)
+                val adbConnected = try {
+                    TesdeckAdbManager.ensureConnected(applicationContext, 4000L)
+                } catch (_: Throwable) {
+                    false
+                }
+
+                if (adbConnected) {
+                    val infoJson = TesdeckAdbManager.launchTesdeckDaemon(
+                        applicationContext,
+                        cfg,
+                        certBytes,
+                        certPass
+                    )
+                    activeBackend = EngineBackend.BUILTIN_ADB
+                    markRunning(EngineBackend.BUILTIN_ADB, cfg, certBytes != null, infoJson)
+                    return@Thread
+                }
+
+                // 2) Fallback to Shizuku if installed & granted
+                if (isShizukuReady()) {
+                    _state.value = _state.value.copy(statusMessage = "Shizuku 호환 모드 바인딩 중...")
+                    bindOrStartShizuku(cfg)
+                    return@Thread
+                }
+
+                // 3) Neither available -> actionable error message
+                val devOn = TesdeckAdbManager.isDeveloperOptionsEnabled(applicationContext)
+                val wifiAdbOn = TesdeckAdbManager.isWirelessDebuggingEnabled(applicationContext)
+                val reason = when {
+                    !devOn -> "개발자 옵션이 꺼져 있습니다. 상단 '권한 설정' 1단계를 먼저 완료해 주세요."
+                    !wifiAdbOn -> "무선 디버깅이 꺼져 있습니다. 개발자 옵션에서 '무선 디버깅'을 켜주세요."
+                    else -> "무선 디버깅 페어링이 필요합니다. 상단 '무선 페어링 시작' 버튼을 눌러 6자리 코드를 입력해 주세요."
+                }
+                fail(reason)
+            } catch (t: Throwable) {
+                fail("엔진 시작 실패: ${t.message}")
+            }
+        }.start()
+    }
+
+    private fun bindOrStartShizuku(cfg: ServerConfig) {
         val svc = remoteService
         if (svc != null && boundToShizuku) {
             launchEngineOnShizuku(cfg)
@@ -189,11 +292,6 @@ class TesdeckForegroundService : Service() {
             try {
                 val svc = remoteService ?: throw IllegalStateException("Shizuku 서비스 미연결")
                 val apkPath = applicationInfo.sourceDir
-                try {
-                    TlsCertManager.syncRemoteCert(applicationContext, force = false)
-                } catch (_: Throwable) {
-                    // Best-effort auto-renewal; fall back to cached certificate if offline
-                }
                 val certBytes = TlsCertManager.readCertBytes(applicationContext)
                 val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
                 val effectiveTlsPort = if (certBytes != null) cfg.tlsPort else 0
@@ -213,33 +311,48 @@ class TesdeckForegroundService : Service() {
                     apkPath
                 )
                 val infoJson = svc.serverInfoJson ?: ""
-                val tlsActive = certBytes != null && infoJson.contains("\"tlsActive\":true")
-                val modeTag = if (tlsActive) "HTTP+HTTPS(TLS)" else "HTTP"
-                _state.value = ServiceState(
-                    running = true,
-                    starting = false,
-                    port = cfg.port,
-                    tlsActive = tlsActive,
-                    tlsPort = if (tlsActive) effectiveTlsPort else 0,
-                    statusMessage = "실행 중 · $modeTag (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
-                    infoJson = infoJson,
-                    lastError = null
-                )
-                val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(
-                    NOTIFICATION_ID,
-                    buildNotification("실행 중 · $modeTag", cfg.port, tlsActive, effectiveTlsPort)
-                )
+                activeBackend = EngineBackend.SHIZUKU
+                markRunning(EngineBackend.SHIZUKU, cfg, certBytes != null, infoJson)
             } catch (t: Throwable) {
                 fail("엔진 시작 실패: ${t.message}")
             }
         }.start()
     }
 
+    private fun markRunning(
+        backend: EngineBackend,
+        cfg: ServerConfig,
+        hasCert: Boolean,
+        infoJson: String
+    ) {
+        val tlsActive = hasCert && infoJson.contains("\"tlsActive\":true")
+        val effectiveTlsPort = if (tlsActive) cfg.tlsPort else 0
+        val modeTag = if (tlsActive) "HTTP+HTTPS(TLS)" else "HTTP"
+        val backendTag = if (backend == EngineBackend.BUILTIN_ADB) "내장 ADB" else "Shizuku"
+        _state.value = ServiceState(
+            running = true,
+            starting = false,
+            backend = backend,
+            port = cfg.port,
+            tlsActive = tlsActive,
+            tlsPort = effectiveTlsPort,
+            statusMessage = "실행 중 · $backendTag · $modeTag (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
+            infoJson = infoJson,
+            lastError = null
+        )
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(
+            NOTIFICATION_ID,
+            buildNotification("실행 중 · $modeTag", cfg.port, tlsActive, effectiveTlsPort)
+        )
+    }
+
     private fun fail(message: String) {
+        activeBackend = EngineBackend.NONE
         _state.value = ServiceState(
             running = false,
             starting = false,
+            backend = EngineBackend.NONE,
             statusMessage = "오류 발생",
             lastError = message
         )
@@ -247,19 +360,38 @@ class TesdeckForegroundService : Service() {
     }
 
     private fun shutdownAll() {
-        try {
-            remoteService?.stopServer()
-        } catch (_: Throwable) {
-        }
-        if (boundToShizuku) {
+        val backend = activeBackend
+        val portToStop = activePort
+        activeBackend = EngineBackend.NONE
+
+        Thread {
             try {
-                Shizuku.unbindUserService(userServiceArgs, shizukuConnection, true)
+                TesdeckAdbManager.stopDaemon(applicationContext, portToStop)
             } catch (_: Throwable) {
             }
-            boundToShizuku = false
+        }.start()
+
+        if (backend == EngineBackend.SHIZUKU || remoteService != null) {
+            try {
+                remoteService?.stopServer()
+            } catch (_: Throwable) {
+            }
+            if (boundToShizuku) {
+                try {
+                    Shizuku.unbindUserService(userServiceArgs, shizukuConnection, true)
+                } catch (_: Throwable) {
+                }
+                boundToShizuku = false
+            }
+            remoteService = null
         }
-        remoteService = null
-        _state.value = ServiceState(running = false, starting = false, statusMessage = "중지됨")
+
+        _state.value = ServiceState(
+            running = false,
+            starting = false,
+            backend = EngineBackend.NONE,
+            statusMessage = "중지됨"
+        )
     }
 
     override fun onDestroy() {
@@ -268,43 +400,6 @@ class TesdeckForegroundService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private fun createNotificationChannel() {
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "tesdeck 스트리밍 서버",
-            NotificationManager.IMPORTANCE_LOW
-        ).apply {
-            description = "가상 디스플레이 H.264 스트리밍 서버 유지"
-        }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-    }
-
-    private fun buildNotification(text: String, port: Int, tlsActive: Boolean, tlsPort: Int): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this, 0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val stopIntent = PendingIntent.getService(
-            this, 1,
-            Intent(this, TesdeckForegroundService::class.java).apply { action = ACTION_STOP },
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
-        val vpnState = TesdeckVpnService.state.value
-        val host = if (vpnState.active) vpnState.virtualIp
-            else NetworkUtils.discoverIpv4Endpoints().firstOrNull()?.ip ?: "localhost"
-        val urlText = if (tlsActive) "https://$host:$tlsPort" else "http://$host:$port"
-
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("tesdeck")
-            .setContentText("$text · $urlText")
-            .setOngoing(true)
-            .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "중지", stopIntent)
-            .build()
-    }
 
     private fun startForegroundCompat(notification: Notification) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -316,5 +411,53 @@ class TesdeckForegroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun createNotificationChannel() {
+        val nm = getSystemService(NotificationManager::class.java)
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            "tesdeck 스트리밍 서버",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Android 가상 디스플레이 스트리밍 백그라운드 서비스"
+        }
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun buildNotification(title: String, port: Int, tlsActive: Boolean, tlsPort: Int): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val openPending = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stopIntent = Intent(this, TesdeckForegroundService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val endpoints = NetworkUtils.discoverIpv4Endpoints()
+        val firstIp = endpoints.firstOrNull()?.ip ?: "localhost"
+        val domain = TlsCertManager.getTlsDomain(applicationContext)
+        val content = if (tlsActive && domain.isNotBlank()) {
+            "https://$domain:$tlsPort (HTTP :$port)"
+        } else {
+            "http://$firstIp:$port"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("tesdeck · $title")
+            .setContentText(content)
+            .setOngoing(true)
+            .setContentIntent(openPending)
+            .addAction(0, "중지", stopPending)
+            .build()
     }
 }
