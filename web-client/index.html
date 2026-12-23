@@ -74,7 +74,10 @@
       <div id="panel-apps" class="panel hidden">
         <div class="panel-header">
           <span>앱 실행 (가상 디스플레이)</span>
-          <button class="close-btn" data-close="panel-apps">✕</button>
+          <div class="header-actions">
+            <button id="btn-apps-refresh" class="icon-mini-btn" title="앱 목록 새로고침">↻</button>
+            <button class="close-btn" data-close="panel-apps">✕</button>
+          </div>
         </div>
         <input id="app-search" type="text" placeholder="앱 검색 (예: 티맵, YouTube, Chrome...)" />
         <div id="app-quick-list" class="quick-row"></div>

@@ -63,6 +63,7 @@ const recentsEmptyEl = document.getElementById('recents-empty') as HTMLDivElemen
 const btnRecentsRefresh = document.getElementById('btn-recents-refresh') as HTMLButtonElement;
 
 const panelApps = document.getElementById('panel-apps') as HTMLDivElement;
+const btnAppsRefresh = document.getElementById('btn-apps-refresh') as HTMLButtonElement;
 const panelSettings = document.getElementById('panel-settings') as HTMLDivElement;
 const appSearch = document.getElementById('app-search') as HTMLInputElement;
 const appQuickList = document.getElementById('app-quick-list') as HTMLDivElement;
@@ -455,9 +456,14 @@ btnApps.addEventListener('click', () => {
   closeAllPanels();
   if (opening) {
     panelApps.classList.remove('hidden');
-    if (appsCache.length === 0) sendJson({ type: 'list_apps' });
+    // Always re-query installed apps so newly installed apps appear without reloading the page
+    sendJson({ type: 'list_apps' });
     appSearch.focus();
   }
+});
+
+btnAppsRefresh.addEventListener('click', () => {
+  sendJson({ type: 'list_apps' });
 });
 
 btnKeyboard.addEventListener('click', () => {

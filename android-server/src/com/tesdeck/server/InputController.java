@@ -678,7 +678,7 @@ public final class InputController {
             PackageManager pm = ctx.getPackageManager();
             Intent main = new Intent(Intent.ACTION_MAIN);
             main.addCategory(Intent.CATEGORY_LAUNCHER);
-            List<ResolveInfo> infos = pm.queryIntentActivities(main, 0);
+            List<ResolveInfo> infos = pm.queryIntentActivities(main, PackageManager.MATCH_ALL);
             infos.sort(Comparator.comparing(ri -> {
                 CharSequence label = ri.loadLabel(pm);
                 return label != null ? label.toString().toLowerCase() : ri.activityInfo.packageName;
