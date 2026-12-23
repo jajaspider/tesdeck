@@ -56,6 +56,7 @@ class MainActivity : AppCompatActivity() {
 
     // Built-in Wireless ADB & Developer Options Wizard controls
     private lateinit var txtPrivilegeStatus: TextView
+    private lateinit var btnToggleWizard: Button
     private lateinit var layoutAdbWizard: LinearLayout
     private lateinit var txtStepDev: TextView
     private lateinit var txtStepDevHint: TextView
@@ -101,6 +102,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingVpnIp: String = TesdeckVpnService.DEFAULT_VIRTUAL_IP
     @Volatile
     private var builtinAdbConnected: Boolean = false
+    private var wizardManuallyExpanded: Boolean = false
 
     private val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
@@ -170,6 +172,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
 
         txtPrivilegeStatus = findViewById(R.id.txt_privilege_status)
+        btnToggleWizard = findViewById(R.id.btn_toggle_wizard)
         layoutAdbWizard = findViewById(R.id.layout_adb_wizard)
         txtStepDev = findViewById(R.id.txt_step_dev)
         txtStepDevHint = findViewById(R.id.txt_step_dev_hint)
@@ -223,6 +226,10 @@ class MainActivity : AppCompatActivity() {
         editTlsPort.setText(TlsCertManager.getTlsPort(this).toString())
         editTlsPassword.setText(TlsCertManager.getTlsPassword(this))
 
+        btnToggleWizard.setOnClickListener {
+            wizardManuallyExpanded = !wizardManuallyExpanded
+            refreshPrivilegeUi(probeAdb = false)
+        }
         btnOpenSettingsStep.setOnClickListener { openAppropriateSettingsScreen() }
         btnStartPairing.setOnClickListener { onStartPairingClicked() }
         btnManualPair.setOnClickListener { showManualPairDialog() }
@@ -352,16 +359,62 @@ class MainActivity : AppCompatActivity() {
         txtStepPair.setTextColor(if (builtinAdbConnected || pairedBefore) 0xFF22C55E.toInt() else 0xFFCBD5E1.toInt())
 
         btnOpenSettingsStep.text = if (devEnabled) "개발자 옵션 열기" else "휴대전화 정보 열기"
-        btnStartPairing.isEnabled = devEnabled
+
+        val ready = builtinAdbConnected || shizukuGranted || (devEnabled && wirelessEnabled && pairedBefore)
+
+        // Collapse wizard automatically once pairing/connection is ready; allow manual expand via '재설정'
+        if (ready && !wizardManuallyExpanded) {
+            layoutAdbWizard.visibility = View.GONE
+            btnToggleWizard.visibility = View.VISIBLE
+            btnToggleWizard.text = "재설정"
+        } else {
+            layoutAdbWizard.visibility = View.VISIBLE
+            btnToggleWizard.visibility = if (ready) View.VISIBLE else View.GONE
+            btnToggleWizard.text = "접기"
+        }
+
+        // Progressive step disclosure: show only the actionable button for the current step
+        when {
+            !devEnabled -> {
+                btnOpenSettingsStep.visibility = View.VISIBLE
+                btnStartPairing.visibility = View.GONE
+                btnManualPair.visibility = View.GONE
+            }
+            !wirelessEnabled -> {
+                btnOpenSettingsStep.visibility = View.VISIBLE
+                btnStartPairing.visibility = View.GONE
+                btnManualPair.visibility = View.GONE
+            }
+            builtinAdbConnected -> {
+                btnOpenSettingsStep.visibility = View.VISIBLE
+                btnStartPairing.visibility = View.GONE
+                btnManualPair.visibility = View.VISIBLE
+                btnManualPair.text = "다시 페어링"
+            }
+            pairedBefore -> {
+                btnOpenSettingsStep.visibility = View.VISIBLE
+                btnStartPairing.visibility = View.VISIBLE
+                btnStartPairing.text = "다시 페어링"
+                btnManualPair.visibility = View.VISIBLE
+                btnManualPair.text = "포트/코드 직접 입력"
+            }
+            else -> {
+                btnOpenSettingsStep.visibility = View.VISIBLE
+                btnStartPairing.visibility = View.VISIBLE
+                btnStartPairing.text = "무선 페어링 시작"
+                btnManualPair.visibility = View.VISIBLE
+                btnManualPair.text = "포트/코드 직접 입력"
+            }
+        }
 
         when {
             builtinAdbConnected || shizukuGranted -> {
-                txtPrivilegeStatus.text = "준비 완료 — 기기 연결 권한 활성"
+                txtPrivilegeStatus.text = "✅ 준비 완료 — 기기 연결됨"
                 txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
             }
             devEnabled && wirelessEnabled && pairedBefore -> {
-                txtPrivilegeStatus.text = "자동 연결 가능 — 'tesdeck 시작'을 눌러주세요"
-                txtPrivilegeStatus.setTextColor(0xFF60A5FA.toInt())
+                txtPrivilegeStatus.text = "✅ 준비 완료 — 바로 'tesdeck 시작'을 누르세요"
+                txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
             }
             !devEnabled -> {
                 txtPrivilegeStatus.text = "1단계: 개발자 옵션을 먼저 켜주세요"
@@ -443,6 +496,7 @@ class MainActivity : AppCompatActivity() {
     private fun renderPairingState(pairing: AdbPairingService.PairingState) {
         when {
             pairing.pairedSuccess -> {
+                wizardManuallyExpanded = false
                 txtPairingLive.visibility = View.VISIBLE
                 txtPairingLive.text = "✅ ${pairing.statusMessage}"
                 txtPairingLive.setTextColor(0xFF22C55E.toInt())
