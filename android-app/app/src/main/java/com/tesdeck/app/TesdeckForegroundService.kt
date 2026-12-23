@@ -23,11 +23,11 @@ class TesdeckForegroundService : Service() {
     data class ServerConfig(
         val port: Int = 8080,
         val tlsPort: Int = 8443,
-        val width: Int = 1280,
-        val height: Int = 800,
-        val dpi: Int = 240,
+        val width: Int = 1600,
+        val height: Int = 1000,
+        val dpi: Int = 200,
         val fps: Int = 30,
-        val bitrate: Int = 4_000_000,
+        val bitrate: Int = 6_000_000,
         val mirror: Boolean = false,
         val decor: Boolean = false
     )
@@ -141,11 +141,11 @@ class TesdeckForegroundService : Service() {
                 val cfg = ServerConfig(
                     port = intent.getIntExtra(EXTRA_PORT, 8080),
                     tlsPort = intent.getIntExtra(EXTRA_TLS_PORT, 8443),
-                    width = intent.getIntExtra(EXTRA_WIDTH, 1280),
-                    height = intent.getIntExtra(EXTRA_HEIGHT, 800),
-                    dpi = intent.getIntExtra(EXTRA_DPI, 240),
+                    width = intent.getIntExtra(EXTRA_WIDTH, 1600),
+                    height = intent.getIntExtra(EXTRA_HEIGHT, 1000),
+                    dpi = intent.getIntExtra(EXTRA_DPI, 200),
                     fps = intent.getIntExtra(EXTRA_FPS, 30),
-                    bitrate = intent.getIntExtra(EXTRA_BITRATE, 4_000_000),
+                    bitrate = intent.getIntExtra(EXTRA_BITRATE, 6_000_000),
                     mirror = intent.getBooleanExtra(EXTRA_MIRROR, false),
                     decor = intent.getBooleanExtra(EXTRA_DECOR, false)
                 )

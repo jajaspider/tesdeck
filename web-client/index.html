@@ -134,21 +134,38 @@
         </div>
 
         <div class="setting-group">
-          <label>화질 / 차량 프리셋</label>
+          <label>화질 / 해상도 프리셋</label>
           <div class="preset-grid">
-            <button class="preset-btn" data-w="1024" data-h="640" data-dpi="200" data-fps="15" data-br="1500000">
+            <button class="preset-btn" data-w="1024" data-h="640" data-dpi="180" data-fps="15" data-br="1500000">
               <strong>MCU2 Eco</strong><span>1024×640 · 15fps</span>
             </button>
-            <button class="preset-btn" data-w="1280" data-h="800" data-dpi="240" data-fps="30" data-br="4000000">
+            <button class="preset-btn" data-w="1280" data-h="800" data-dpi="200" data-fps="30" data-br="4000000">
               <strong>Balanced</strong><span>1280×800 · 30fps</span>
             </button>
-            <button class="preset-btn" data-w="1600" data-h="1000" data-dpi="280" data-fps="60" data-br="8000000">
-              <strong>MCU3 Crisp</strong><span>1600×1000 · 60fps</span>
+            <button class="preset-btn" data-w="1600" data-h="1000" data-dpi="200" data-fps="30" data-br="6000000">
+              <strong>Crisp Wide</strong><span>1600×1000 · 30fps</span>
+            </button>
+            <button class="preset-btn" data-w="1920" data-h="1200" data-dpi="220" data-fps="30" data-br="8000000">
+              <strong>Tesla FHD+</strong><span>1920×1200 · 30fps</span>
+            </button>
+            <button class="preset-btn" data-w="1920" data-h="1200" data-dpi="220" data-fps="60" data-br="10000000">
+              <strong>Tesla Ultra</strong><span>1920×1200 · 60fps</span>
             </button>
             <button class="preset-btn" id="btn-match-viewport">
-              <strong>Viewport 자동</strong><span>현재 브라우저 1:1</span>
+              <strong>Viewport 자동</strong><span>브라우저 1:1 맞춤</span>
             </button>
           </div>
+        </div>
+
+        <div class="setting-group">
+          <label>UI 크기 / DPI (낮을수록 네이버지도·티맵이 넓게 보임)</label>
+          <div class="seg-row seg-row-4" id="dpi-selector">
+            <button data-dpi="160" class="seg-btn">아주 넓게</button>
+            <button data-dpi="200" class="seg-btn active">넓게</button>
+            <button data-dpi="240" class="seg-btn">표준</button>
+            <button data-dpi="280" class="seg-btn">크게</button>
+          </div>
+          <div class="hint" id="dpi-hint">현재 DPI: -</div>
         </div>
 
         <div class="setting-group">

@@ -99,7 +99,10 @@ public final class VideoEncoder {
         }
         if (forceBaseline) {
             fmt.setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
-            fmt.setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4);
+            int level = (width * height > 1920 * 1080)
+                    ? MediaCodecInfo.CodecProfileLevel.AVCLevel51
+                    : MediaCodecInfo.CodecProfileLevel.AVCLevel42;
+            fmt.setInteger(MediaFormat.KEY_LEVEL, level);
         }
         return fmt;
     }

@@ -553,6 +553,11 @@ body,
   transform: translateX(-50%) translateY(0);
 }
 
+#panel-settings {
+  overflow-y: auto;
+  touch-action: pan-y;
+}
+
 .setting-group {
   margin-bottom: 14px;
 }
@@ -568,6 +573,10 @@ body,
   display: grid;
   grid-template-columns: repeat(3, 1fr);
   gap: 6px;
+}
+
+.seg-row-4 {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .seg-btn {

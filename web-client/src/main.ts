@@ -71,6 +71,8 @@ const appListEl = document.getElementById('app-list') as HTMLDivElement;
 
 const decoderSelector = document.getElementById('decoder-selector') as HTMLDivElement;
 const decoderHint = document.getElementById('decoder-hint') as HTMLDivElement;
+const dpiSelector = document.getElementById('dpi-selector') as HTMLDivElement;
+const dpiHint = document.getElementById('dpi-hint') as HTMLDivElement;
 const chkMirror = document.getElementById('chk-mirror') as HTMLInputElement;
 const chkDecor = document.getElementById('chk-decor') as HTMLInputElement;
 const btnApplyMode = document.getElementById('btn-apply-mode') as HTMLButtonElement;
@@ -186,6 +188,84 @@ function getWsUrl(): string {
   return `${proto}//${window.location.host}/ws`;
 }
 
+const DISPLAY_PREF_KEY = 'tesdeck_display_pref_v1';
+interface SavedDisplayPref {
+  mode: 'preset' | 'viewport';
+  width?: number;
+  height?: number;
+  dpi: number;
+  fps?: number;
+  bitrate?: number;
+}
+let appliedSavedPref = false;
+
+function loadDisplayPref(): SavedDisplayPref | null {
+  try {
+    const raw = window.localStorage.getItem(DISPLAY_PREF_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedDisplayPref;
+    if (!parsed || typeof parsed.dpi !== 'number') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function saveDisplayPref(pref: SavedDisplayPref): void {
+  try {
+    window.localStorage.setItem(DISPLAY_PREF_KEY, JSON.stringify(pref));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function updateDpiUi(dpi: number): void {
+  dpiHint.textContent = `현재 DPI: ${dpi} (${serverInfo ? `${Math.round((serverInfo.width * 160) / dpi)}×${Math.round((serverInfo.height * 160) / dpi)} dp` : '-'})`;
+  dpiSelector.querySelectorAll<HTMLButtonElement>('[data-dpi]').forEach((btn) => {
+    btn.classList.toggle('active', Number(btn.dataset.dpi) === dpi);
+  });
+}
+
+function computeViewportResolution(): { width: number; height: number } {
+  const stage = document.getElementById('stage')!;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const width = Math.max(800, Math.min(2200, Math.round(stage.clientWidth * dpr))) & ~1;
+  const height = Math.max(480, Math.min(1400, Math.round(stage.clientHeight * dpr))) & ~1;
+  return { width, height };
+}
+
+function applySavedDisplayPrefIfNeeded(info: ServerInfo): void {
+  if (appliedSavedPref) return;
+  appliedSavedPref = true;
+  const pref = loadDisplayPref();
+  if (!pref) return;
+
+  if (pref.mode === 'viewport') {
+    const vp = computeViewportResolution();
+    if (Math.abs(info.width - vp.width) > 16 || Math.abs(info.height - vp.height) > 16 || info.dpi !== pref.dpi) {
+      sendJson({
+        type: 'resize',
+        width: vp.width,
+        height: vp.height,
+        dpi: pref.dpi,
+        fps: pref.fps ?? info.fps,
+        bitrate: pref.bitrate ?? Math.max(info.bitrate, 6_000_000),
+      });
+    }
+  } else if (pref.width && pref.height) {
+    if (info.width !== pref.width || info.height !== pref.height || info.dpi !== pref.dpi) {
+      sendJson({
+        type: 'resize',
+        width: pref.width,
+        height: pref.height,
+        dpi: pref.dpi,
+        fps: pref.fps ?? info.fps,
+        bitrate: pref.bitrate ?? info.bitrate,
+      });
+    }
+  }
+}
+
 function connect(): void {
   if (reconnectTimer !== null) {
     window.clearTimeout(reconnectTimer);
@@ -235,6 +315,8 @@ function connect(): void {
         chkMirror.checked = Boolean(serverInfo.mirror);
         chkDecor.checked = Boolean(serverInfo.decor);
         hudRes.textContent = `${serverInfo.width}×${serverInfo.height}`;
+        updateDpiUi(serverInfo.dpi);
+        applySavedDisplayPrefIfNeeded(serverInfo);
       } else if (msg.type === 'apps' && Array.isArray(msg.apps)) {
         appsCache = msg.apps as LaunchableApp[];
         renderApps();
@@ -646,25 +728,44 @@ decoderSelector.querySelectorAll<HTMLButtonElement>('[data-decoder]').forEach((b
 // Quality presets
 document.querySelectorAll<HTMLButtonElement>('.preset-btn[data-w]').forEach((btn) => {
   btn.addEventListener('click', () => {
-    sendJson({
-      type: 'resize',
-      width: Number(btn.dataset.w),
-      height: Number(btn.dataset.h),
-      dpi: Number(btn.dataset.dpi),
-      fps: Number(btn.dataset.fps),
-      bitrate: Number(btn.dataset.br),
-    });
+    const width = Number(btn.dataset.w);
+    const height = Number(btn.dataset.h);
+    const dpi = Number(btn.dataset.dpi);
+    const fps = Number(btn.dataset.fps);
+    const bitrate = Number(btn.dataset.br);
+    saveDisplayPref({ mode: 'preset', width, height, dpi, fps, bitrate });
+    sendJson({ type: 'resize', width, height, dpi, fps, bitrate });
     closeAllPanels();
   });
 });
 
 btnMatchViewport.addEventListener('click', () => {
-  const stage = document.getElementById('stage')!;
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  const w = Math.max(640, Math.min(1920, Math.round(stage.clientWidth * dpr))) & ~1;
-  const h = Math.max(480, Math.min(1200, Math.round(stage.clientHeight * dpr))) & ~1;
-  sendJson({ type: 'resize', width: w, height: h, dpi: 240 });
+  const vp = computeViewportResolution();
+  const dpi = serverInfo?.dpi ?? 200;
+  const fps = serverInfo?.fps ?? 30;
+  const bitrate = vp.width >= 1800 ? 8_000_000 : 6_000_000;
+  saveDisplayPref({ mode: 'viewport', dpi, fps, bitrate });
+  sendJson({ type: 'resize', width: vp.width, height: vp.height, dpi, fps, bitrate });
   closeAllPanels();
+});
+
+// DPI / UI scale selector (lower DPI = more map real estate for Naver Map / TMAP)
+dpiSelector.querySelectorAll<HTMLButtonElement>('[data-dpi]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const dpi = Number(btn.dataset.dpi);
+    const prev = loadDisplayPref();
+    const w = serverInfo?.width ?? 1600;
+    const h = serverInfo?.height ?? 1000;
+    const fps = serverInfo?.fps ?? 30;
+    const bitrate = serverInfo?.bitrate ?? 6_000_000;
+    if (prev?.mode === 'viewport') {
+      saveDisplayPref({ ...prev, dpi });
+    } else {
+      saveDisplayPref({ mode: 'preset', width: w, height: h, dpi, fps, bitrate });
+    }
+    updateDpiUi(dpi);
+    sendJson({ type: 'resize', width: w, height: h, dpi, fps, bitrate });
+  });
 });
 
 btnApplyMode.addEventListener('click', () => {
