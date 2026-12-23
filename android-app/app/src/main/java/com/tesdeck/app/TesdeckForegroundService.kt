@@ -118,7 +118,7 @@ class TesdeckForegroundService : Service() {
                     port = obj.optInt("port", port),
                     tlsActive = tlsActive,
                     tlsPort = tlsPort,
-                    statusMessage = "실행 중 · 내장 ADB · $modeTag (${w}×${h} @${fps}fps)",
+                    statusMessage = "실행 중 · $modeTag (${w}×${h} @${fps}fps)",
                     infoJson = infoJson,
                     lastError = null
                 )
@@ -163,7 +163,7 @@ class TesdeckForegroundService : Service() {
                 _state.value = ServiceState(
                     running = false,
                     starting = false,
-                    statusMessage = "Shizuku 서비스 연결 해제됨"
+                    statusMessage = "권한 서비스 연결 해제됨"
                 )
                 stopSelf()
             }
@@ -201,7 +201,7 @@ class TesdeckForegroundService : Service() {
                     running = false,
                     starting = true,
                     port = cfg.port,
-                    statusMessage = "권한 백엔드 연결 중 (내장 무선 ADB)..."
+                    statusMessage = "무선 디버깅 연결 중..."
                 )
                 startWithBestBackend(cfg)
             }
@@ -252,9 +252,9 @@ class TesdeckForegroundService : Service() {
                     return@Thread
                 }
 
-                // 2) Fallback to Shizuku if installed & granted
+                // 2) Silent fallback if external privileged binder is already granted
                 if (isShizukuReady()) {
-                    _state.value = _state.value.copy(statusMessage = "Shizuku 호환 모드 바인딩 중...")
+                    _state.value = _state.value.copy(statusMessage = "엔진 시작 중...")
                     bindOrStartShizuku(cfg)
                     return@Thread
                 }
@@ -328,7 +328,6 @@ class TesdeckForegroundService : Service() {
         val tlsActive = hasCert && infoJson.contains("\"tlsActive\":true")
         val effectiveTlsPort = if (tlsActive) cfg.tlsPort else 0
         val modeTag = if (tlsActive) "HTTP+HTTPS(TLS)" else "HTTP"
-        val backendTag = if (backend == EngineBackend.BUILTIN_ADB) "내장 ADB" else "Shizuku"
         _state.value = ServiceState(
             running = true,
             starting = false,
@@ -336,7 +335,7 @@ class TesdeckForegroundService : Service() {
             port = cfg.port,
             tlsActive = tlsActive,
             tlsPort = effectiveTlsPort,
-            statusMessage = "실행 중 · $backendTag · $modeTag (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
+            statusMessage = "실행 중 · $modeTag (${cfg.width}×${cfg.height} @${cfg.fps}fps)",
             infoJson = infoJson,
             lastError = null
         )

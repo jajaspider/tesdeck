@@ -113,7 +113,7 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 refreshPrivilegeUi(probeAdb = false)
                 if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                    Toast.makeText(this, "Shizuku 권한이 허용되었습니다.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "연결 권한이 허용되었습니다.", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -345,7 +345,7 @@ class MainActivity : AppCompatActivity() {
         txtStepWireless.setTextColor(if (wirelessEnabled) 0xFF22C55E.toInt() else 0xFFCBD5E1.toInt())
 
         txtStepPair.text = when {
-            builtinAdbConnected -> "3. 기기 페어링: ✅ 연결됨 (내장 무선 ADB)"
+            builtinAdbConnected -> "3. 기기 페어링: ✅ 연결됨"
             pairedBefore -> "3. 기기 페어링: ✅ 페어링 기록 있음 (자동 연결 대기)"
             else -> "3. 기기 페어링: ⬜ 최초 1회 6자리 코드 입력 필요"
         }
@@ -355,16 +355,12 @@ class MainActivity : AppCompatActivity() {
         btnStartPairing.isEnabled = devEnabled
 
         when {
-            builtinAdbConnected -> {
-                txtPrivilegeStatus.text = "준비 완료 — 내장 무선 ADB 연결됨 (Shizuku 불필요)"
-                txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
-            }
-            shizukuGranted -> {
-                txtPrivilegeStatus.text = "준비 완료 — Shizuku 호환 모드 연결됨"
+            builtinAdbConnected || shizukuGranted -> {
+                txtPrivilegeStatus.text = "준비 완료 — 기기 연결 권한 활성"
                 txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
             }
             devEnabled && wirelessEnabled && pairedBefore -> {
-                txtPrivilegeStatus.text = "내장 무선 ADB 자동 연결 가능 — 'tesdeck 시작'을 눌러주세요"
+                txtPrivilegeStatus.text = "자동 연결 가능 — 'tesdeck 시작'을 눌러주세요"
                 txtPrivilegeStatus.setTextColor(0xFF60A5FA.toInt())
             }
             !devEnabled -> {
@@ -381,22 +377,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Only surface Shizuku controls if Shizuku is actually running on the device
-        if (shizukuAlive) {
-            txtShizukuStatus.visibility = View.VISIBLE
-            if (shizukuGranted) {
-                txtShizukuStatus.text = "• Shizuku 호환 모드 감지됨 (권한 허용됨)"
-                txtShizukuStatus.setTextColor(0xFF22C55E.toInt())
-                btnGrantShizuku.visibility = View.GONE
-            } else {
-                txtShizukuStatus.text = "• Shizuku 실행 중 — 호환 모드 사용 시 권한 허용"
-                txtShizukuStatus.setTextColor(0xFF60A5FA.toInt())
-                btnGrantShizuku.visibility = View.VISIBLE
-            }
-        } else {
-            txtShizukuStatus.visibility = View.GONE
-            btnGrantShizuku.visibility = View.GONE
-        }
+        // Keep legacy privilege row hidden from UI
+        txtShizukuStatus.visibility = View.GONE
+        btnGrantShizuku.visibility = View.GONE
 
         if (probeAdb && (wirelessEnabled || pairedBefore)) {
             probeBuiltinAdb(showToast = false)
