@@ -358,17 +358,19 @@ class TesdeckForegroundService : Service() {
         stopSelf()
     }
 
-    private fun shutdownAll() {
+    private fun shutdownAll(preserveError: Boolean = false) {
         val backend = activeBackend
         val portToStop = activePort
         activeBackend = EngineBackend.NONE
 
-        Thread {
-            try {
-                TesdeckAdbManager.stopDaemon(applicationContext, portToStop)
-            } catch (_: Throwable) {
-            }
-        }.start()
+        if (!preserveError || backend != EngineBackend.NONE) {
+            Thread {
+                try {
+                    TesdeckAdbManager.stopDaemon(applicationContext, portToStop)
+                } catch (_: Throwable) {
+                }
+            }.start()
+        }
 
         if (backend == EngineBackend.SHIZUKU || remoteService != null) {
             try {
@@ -385,16 +387,18 @@ class TesdeckForegroundService : Service() {
             remoteService = null
         }
 
-        _state.value = ServiceState(
-            running = false,
-            starting = false,
-            backend = EngineBackend.NONE,
-            statusMessage = "중지됨"
-        )
+        if (!preserveError || _state.value.lastError == null) {
+            _state.value = ServiceState(
+                running = false,
+                starting = false,
+                backend = EngineBackend.NONE,
+                statusMessage = "중지됨"
+            )
+        }
     }
 
     override fun onDestroy() {
-        shutdownAll()
+        shutdownAll(preserveError = true)
         super.onDestroy()
     }
 

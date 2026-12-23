@@ -177,19 +177,26 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
         fun execShell(context: Context, command: String): String {
             val mgr = getInstance(context)
             if (!mgr.isConnected && !ensureConnected(context)) {
-                throw IllegalStateException("내장 무선 ADB가 연결되어 있지 않습니다.")
+                throw IllegalStateException("무선 디버깅이 연결되어 있지 않습니다.")
             }
             mgr.openStream("shell:$command").use { stream ->
+                val baos = ByteArrayOutputStream(1024)
                 stream.openInputStream().use { input ->
-                    val baos = ByteArrayOutputStream(1024)
                     val buf = ByteArray(4096)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        baos.write(buf, 0, n)
+                    try {
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n < 0) break
+                            baos.write(buf, 0, n)
+                        }
+                    } catch (e: java.io.IOException) {
+                        // libadb-android's AdbInputStream throws IOException("Stream closed.") on remote EOF
+                        if (!stream.isClosed && e.message?.contains("closed", ignoreCase = true) != true) {
+                            throw e
+                        }
                     }
-                    return baos.toString(StandardCharsets.UTF_8.name())
                 }
+                return baos.toString(StandardCharsets.UTF_8.name())
             }
         }
 
@@ -297,16 +304,30 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
                 payload.toString().toByteArray(StandardCharsets.UTF_8),
                 Base64.NO_WRAP
             )
+            val b64Path = "/data/local/tmp/.tesdeck_launch.b64"
             val cfgPath = "/data/local/tmp/.tesdeck_launch.json"
             val logPath = "/data/local/tmp/tesdeck-server.log"
 
-            // Write 0600 temp config (immediately unlinked by ServerMain on startup) and launch detached daemon
-            val launchCmd = "umask 077; " +
-                "printf '%s' '$b64Json' | base64 -d > '$cfgPath' && " +
-                "chmod 600 '$cfgPath' && " +
-                "CLASSPATH='$apkPath' nohup /system/bin/app_process /system/bin com.tesdeck.server.ServerMain " +
-                "--config-file '$cfgPath' </dev/null >'$logPath' 2>&1 & echo STARTED"
+            // Write base64 config in small chunks via execShell (avoids ADB OPEN 4KB & PTY canonical buffer limits)
+            val chunkSize = 700
+            execShell(context, "umask 077; rm -f '$b64Path' '$cfgPath'; : > '$b64Path' && chmod 600 '$b64Path'")
+            var offset = 0
+            while (offset < b64Json.length) {
+                val end = minOf(offset + chunkSize, b64Json.length)
+                val chunk = b64Json.substring(offset, end)
+                execShell(context, "printf '%s' '$chunk' >> '$b64Path'")
+                offset = end
+            }
 
+            // Step 1: Decode base64 synchronously and remove temp b64 file
+            execShell(
+                context,
+                "umask 077; base64 -d '$b64Path' > '$cfgPath' && rm -f '$b64Path' && chmod 600 '$cfgPath'"
+            )
+
+            // Step 2: Launch detached UID 2000 daemon in its own session (immune to SIGHUP when ADB stream closes)
+            val launchCmd = "CLASSPATH='$apkPath' setsid /system/bin/app_process /system/bin " +
+                "com.tesdeck.server.ServerMain --config-file '$cfgPath' </dev/null >'$logPath' 2>&1 & sleep 0.2"
             execShell(context, launchCmd)
 
             // Wait up to 6 seconds for loopback /api/info to respond
