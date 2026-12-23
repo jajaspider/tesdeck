@@ -99,7 +99,7 @@ object TlsCertManager {
 
     fun getTlsDomain(context: Context): String {
         val saved = prefs(context).getString(KEY_TLS_DOMAIN, null)
-        return if (saved != null) saved else BuildConfig.DEFAULT_TLS_DOMAIN
+        return if (!saved.isNullOrBlank()) saved else BuildConfig.DEFAULT_TLS_DOMAIN
     }
 
     fun getTlsPort(context: Context): Int =
@@ -107,17 +107,17 @@ object TlsCertManager {
 
     fun getTlsPassword(context: Context): String {
         val saved = prefs(context).getString(KEY_TLS_PASSWORD, null)
-        return if (saved != null) saved else BuildConfig.DEFAULT_TLS_PASSWORD
+        return if (!saved.isNullOrEmpty()) saved else BuildConfig.DEFAULT_TLS_PASSWORD
     }
 
     fun getTlsCertUrl(context: Context): String {
         val saved = prefs(context).getString(KEY_TLS_CERT_URL, null)
-        return if (saved != null) saved else BuildConfig.DEFAULT_TLS_CERT_URL
+        return if (!saved.isNullOrBlank()) saved else BuildConfig.DEFAULT_TLS_CERT_URL
     }
 
     fun getTlsCertToken(context: Context): String {
         val saved = prefs(context).getString(KEY_TLS_CERT_TOKEN, null)
-        return if (saved != null) saved else BuildConfig.DEFAULT_TLS_CERT_TOKEN
+        return if (!saved.isNullOrBlank()) saved else BuildConfig.DEFAULT_TLS_CERT_TOKEN
     }
 
     fun readCertBytes(context: Context): ByteArray? {
