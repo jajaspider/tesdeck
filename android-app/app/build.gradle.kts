@@ -5,14 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val isPublicBuild = (project.findProperty("tesdeckPublicBuild")?.toString()?.toBoolean() == true) ||
+    gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
+
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")
-    if (f.isFile) {
+    if (!isPublicBuild && f.isFile) {
         f.inputStream().use { load(it) }
     }
 }
 
 fun localPropString(key: String, defaultValue: String = ""): String {
+    if (isPublicBuild) return defaultValue
     val raw = localProps.getProperty(key, defaultValue) ?: defaultValue
     return raw.replace("\\", "\\\\").replace("\"", "\\\"")
 }
