@@ -40,7 +40,7 @@ import java.util.concurrent.TimeUnit
 /**
  * Built-in Android 11+ Wireless ADB pairing & client manager.
  * Allows tesdeck to launch its own UID 2000 (shell) VirtualDisplay daemon directly via
- * Wireless Debugging without requiring the separate Shizuku app.
+ * Wireless Debugging as a self-contained single app.
  */
 class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnectionManager() {
 
@@ -222,6 +222,43 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
         }
 
         /**
+         * Invokes the running UID 2000 daemon's authenticated loopback /api/device endpoint to toggle
+         * Galaxy Wi-Fi / Mobile Data / Mobile Hotspot (works even after Wi-Fi / ADB is turned off!).
+         */
+        fun applyDeviceNetwork(
+            context: Context,
+            wifi: String? = null,
+            data: String? = null,
+            hotspot: String? = null,
+            port: Int = getActivePort(context)
+        ): String? {
+            val token = getControlToken(context)
+            if (token.isEmpty()) return null
+            val params = mutableListOf<String>()
+            if (!wifi.isNullOrBlank()) params.add("wifi=$wifi")
+            if (!data.isNullOrBlank()) params.add("data=$data")
+            if (!hotspot.isNullOrBlank()) params.add("hotspot=$hotspot")
+            if (params.isEmpty()) return null
+            val urlStr = "http://127.0.0.1:$port/api/device?${params.joinToString("&")}"
+            return try {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 2000
+                    readTimeout = 8000
+                    setRequestProperty("X-Tesdeck-Control", token)
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return null
+                    conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /**
          * Cleanly stops a running ADB-launched tesdeck engine via its authenticated loopback endpoint,
          * with an optional ADB pkill fallback if loopback shutdown fails.
          */
@@ -256,7 +293,7 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
 
         /**
          * Launches com.tesdeck.server.ServerMain directly from this APK as a detached UID 2000 daemon
-         * via built-in Wireless ADB (no Shizuku required).
+         * via built-in Wireless ADB.
          */
         fun launchTesdeckDaemon(
             context: Context,

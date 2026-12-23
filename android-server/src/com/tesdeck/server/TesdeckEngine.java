@@ -469,4 +469,10 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
             cb.run();
         }
     }
+
+    @Override
+    public JSONObject onDeviceControlRequested(String wifi, String data, String hotspot) {
+        System.out.println("[tesdeck] Loopback device control: wifi=" + wifi + " data=" + data + " hotspot=" + hotspot);
+        return DeviceNetworkController.apply(wifi, data, hotspot);
+    }
 }

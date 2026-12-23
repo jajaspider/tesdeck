@@ -5,28 +5,22 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.ServiceConnection
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.VpnService
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
-import rikka.shizuku.Shizuku
 
 class TesdeckForegroundService : Service() {
-
-    enum class EngineBackend {
-        NONE,
-        BUILTIN_ADB,
-        SHIZUKU
-    }
 
     data class ServerConfig(
         val port: Int = 8080,
@@ -43,7 +37,6 @@ class TesdeckForegroundService : Service() {
     data class ServiceState(
         val running: Boolean = false,
         val starting: Boolean = false,
-        val backend: EngineBackend = EngineBackend.NONE,
         val statusMessage: String = "중지됨",
         val port: Int = 8080,
         val tlsActive: Boolean = false,
@@ -58,6 +51,8 @@ class TesdeckForegroundService : Service() {
 
         const val ACTION_START = "com.tesdeck.app.action.START"
         const val ACTION_STOP = "com.tesdeck.app.action.STOP"
+        const val ACTION_CAR_CONNECTED = "com.tesdeck.app.action.CAR_CONNECTED"
+        const val ACTION_CAR_DISCONNECTED = "com.tesdeck.app.action.CAR_DISCONNECTED"
 
         const val EXTRA_PORT = "port"
         const val EXTRA_TLS_PORT = "tls_port"
@@ -95,8 +90,26 @@ class TesdeckForegroundService : Service() {
             context.startService(intent)
         }
 
+        fun onCarBluetoothConnected(context: Context) {
+            val intent = Intent(context, TesdeckForegroundService::class.java).apply {
+                action = ACTION_CAR_CONNECTED
+            }
+            context.startForegroundService(intent)
+        }
+
+        fun onCarBluetoothDisconnected(context: Context) {
+            val intent = Intent(context, TesdeckForegroundService::class.java).apply {
+                action = ACTION_CAR_DISCONNECTED
+            }
+            try {
+                context.startService(intent)
+            } catch (_: Throwable) {
+                context.startForegroundService(intent)
+            }
+        }
+
         /**
-         * Reconciles UI state if a detached built-in ADB daemon is already running on loopback
+         * Reconciles UI state if a detached daemon is already running on loopback
          * (e.g., after app UI process restart while driving).
          */
         fun syncRunningDaemonState(context: Context, port: Int = TesdeckAdbManager.getActivePort(context)) {
@@ -114,7 +127,6 @@ class TesdeckForegroundService : Service() {
                 _state.value = ServiceState(
                     running = true,
                     starting = false,
-                    backend = EngineBackend.BUILTIN_ADB,
                     port = obj.optInt("port", port),
                     tlsActive = tlsActive,
                     tlsPort = tlsPort,
@@ -127,48 +139,11 @@ class TesdeckForegroundService : Service() {
         }
     }
 
-    private var remoteService: ITesdeckService? = null
-    private var pendingConfig: ServerConfig? = null
-    private var boundToShizuku = false
-    private var activeBackend: EngineBackend = EngineBackend.NONE
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingDisconnectRunnable: Runnable? = null
     private var activePort: Int = 8080
-
-    private val userServiceArgs by lazy {
-        Shizuku.UserServiceArgs(ComponentName(packageName, TesdeckUserService::class.java.name))
-            .daemon(false)
-            .processNameSuffix("tesdeck_engine")
-            .debuggable(BuildConfig.DEBUG)
-            .version(BuildConfig.VERSION_CODE)
-    }
-
-    private val shizukuConnection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            if (binder == null || !binder.pingBinder()) {
-                fail("Shizuku UserService 바인더 연결 실패")
-                return
-            }
-            remoteService = ITesdeckService.Stub.asInterface(binder)
-            boundToShizuku = true
-            val cfg = pendingConfig
-            if (cfg != null) {
-                launchEngineOnShizuku(cfg)
-            }
-        }
-
-        override fun onServiceDisconnected(name: ComponentName?) {
-            remoteService = null
-            boundToShizuku = false
-            if (activeBackend == EngineBackend.SHIZUKU) {
-                activeBackend = EngineBackend.NONE
-                _state.value = ServiceState(
-                    running = false,
-                    starting = false,
-                    statusMessage = "권한 서비스 연결 해제됨"
-                )
-                stopSelf()
-            }
-        }
-    }
+    @Volatile
+    private var daemonActive: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -178,11 +153,13 @@ class TesdeckForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                shutdownAll()
+                cancelPendingDisconnect()
+                shutdownAll(preserveError = false)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
+                cancelPendingDisconnect()
                 val cfg = ServerConfig(
                     port = intent.getIntExtra(EXTRA_PORT, 8080),
                     tlsPort = intent.getIntExtra(EXTRA_TLS_PORT, 8443),
@@ -194,7 +171,6 @@ class TesdeckForegroundService : Service() {
                     mirror = intent.getBooleanExtra(EXTRA_MIRROR, false),
                     decor = intent.getBooleanExtra(EXTRA_DECOR, false)
                 )
-                pendingConfig = cfg
                 activePort = cfg.port
                 startForegroundCompat(buildNotification("tesdeck 시작 중...", cfg.port, false, 0))
                 _state.value = ServiceState(
@@ -203,28 +179,51 @@ class TesdeckForegroundService : Service() {
                     port = cfg.port,
                     statusMessage = "무선 디버깅 연결 중..."
                 )
-                startWithBestBackend(cfg)
+                launchBuiltinDaemon(cfg, carAutoConnect = false)
+            }
+            ACTION_CAR_CONNECTED -> {
+                cancelPendingDisconnect()
+                val cfg = CarAutoConfig.loadLastServerConfig(applicationContext)
+                activePort = cfg.port
+                startForegroundCompat(buildNotification("차량 연결 감지 · 자동 시작 중...", cfg.port, false, 0))
+                _state.value = ServiceState(
+                    running = false,
+                    starting = true,
+                    port = cfg.port,
+                    statusMessage = "차량 연결 감지 · 자동 시작 중..."
+                )
+                launchBuiltinDaemon(cfg, carAutoConnect = true)
+            }
+            ACTION_CAR_DISCONNECTED -> {
+                val autoCfg = CarAutoConfig.load(applicationContext)
+                val delayMs = autoCfg.disconnectDelaySec * 1000L
+                cancelPendingDisconnect()
+                startForegroundCompat(
+                    buildNotification("차량 연결 해제 · ${autoCfg.disconnectDelaySec}초 후 자동 종료", activePort, false, 0)
+                )
+                val r = Runnable {
+                    pendingDisconnectRunnable = null
+                    performCarDisconnectCleanup(autoCfg)
+                }
+                pendingDisconnectRunnable = r
+                mainHandler.postDelayed(r, delayMs)
             }
         }
         return START_STICKY
     }
 
-    private fun isShizukuReady(): Boolean {
-        return try {
-            Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
+    private fun cancelPendingDisconnect() {
+        val r = pendingDisconnectRunnable
+        if (r != null) {
+            mainHandler.removeCallbacks(r)
+            pendingDisconnectRunnable = null
         }
     }
 
-    /**
-     * Prefers built-in Wireless ADB (zero external apps needed).
-     * Automatically falls back to Shizuku if built-in ADB is unavailable and Shizuku is granted.
-     */
-    private fun startWithBestBackend(cfg: ServerConfig) {
+    private fun launchBuiltinDaemon(cfg: ServerConfig, carAutoConnect: Boolean) {
         Thread {
             try {
-                // Best-effort remote TLS cert sync before launching engine
+                // Best-effort remote TLS cert sync before launching engine (while Wi-Fi/internet is up)
                 try {
                     TlsCertManager.syncRemoteCert(applicationContext, force = false)
                 } catch (_: Throwable) {
@@ -233,94 +232,97 @@ class TesdeckForegroundService : Service() {
                 val certBytes = TlsCertManager.readCertBytes(applicationContext)
                 val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
 
-                // 1) Try built-in Wireless ADB first (no Shizuku required!)
-                val adbConnected = try {
-                    TesdeckAdbManager.ensureConnected(applicationContext, 4000L)
-                } catch (_: Throwable) {
-                    false
-                }
+                // If daemon is already alive on loopback, reuse it instead of requiring Wireless ADB again
+                var infoJson = TesdeckAdbManager.queryLoopbackInfo(cfg.port)
+                if (infoJson == null || !infoJson.contains("\"running\":true")) {
+                    val adbConnected = try {
+                        TesdeckAdbManager.ensureConnected(applicationContext, 4500L)
+                    } catch (_: Throwable) {
+                        false
+                    }
 
-                if (adbConnected) {
-                    val infoJson = TesdeckAdbManager.launchTesdeckDaemon(
+                    if (!adbConnected) {
+                        val devOn = TesdeckAdbManager.isDeveloperOptionsEnabled(applicationContext)
+                        val wifiAdbOn = TesdeckAdbManager.isWirelessDebuggingEnabled(applicationContext)
+                        val reason = when {
+                            !devOn -> "개발자 옵션이 꺼져 있습니다. 상단 '기기 연결 권한' 1단계를 먼저 완료해 주세요."
+                            !wifiAdbOn -> "무선 디버깅이 꺼져 있습니다. 개발자 옵션에서 '무선 디버깅'을 켜주세요."
+                            else -> "무선 디버깅 페어링이 필요합니다. 상단 '무선 페어링 시작' 버튼을 눌러 6자리 코드를 입력해 주세요."
+                        }
+                        fail(reason)
+                        return@Thread
+                    }
+
+                    // Step 1: Launch UID 2000 daemon FIRST (while Wi-Fi / Wireless Debugging is still active!)
+                    infoJson = TesdeckAdbManager.launchTesdeckDaemon(
                         applicationContext,
                         cfg,
                         certBytes,
                         certPass
                     )
-                    activeBackend = EngineBackend.BUILTIN_ADB
-                    markRunning(EngineBackend.BUILTIN_ADB, cfg, certBytes != null, infoJson)
-                    return@Thread
                 }
 
-                // 2) Silent fallback if external privileged binder is already granted
-                if (isShizukuReady()) {
-                    _state.value = _state.value.copy(statusMessage = "엔진 시작 중...")
-                    bindOrStartShizuku(cfg)
-                    return@Thread
+                daemonActive = true
+
+                // Step 2: If triggered by Car Bluetooth, toggle Wi-Fi OFF / Mobile Data ON / Hotspot ON / VPN ON
+                if (carAutoConnect) {
+                    val autoCfg = CarAutoConfig.load(applicationContext)
+                    val wifiAct = if (autoCfg.disableWifiOnConnect) "off" else null
+                    val dataAct = if (autoCfg.enableDataOnConnect) "on" else null
+                    val hotspotAct = if (autoCfg.enableHotspotOnConnect) "on" else null
+                    if (wifiAct != null || dataAct != null || hotspotAct != null) {
+                        val netRes = TesdeckAdbManager.applyDeviceNetwork(
+                            applicationContext,
+                            wifi = wifiAct,
+                            data = dataAct,
+                            hotspot = hotspotAct,
+                            port = cfg.port
+                        )
+                        Log.i("tesdeck", "Car connect network apply: $netRes")
+                    }
+                    if (autoCfg.enableVpnOnConnect && VpnService.prepare(applicationContext) == null) {
+                        val vip = TlsCertManager.getVirtualIp(applicationContext)
+                        TesdeckVpnService.start(applicationContext, vip)
+                    }
                 }
 
-                // 3) Neither available -> actionable error message
-                val devOn = TesdeckAdbManager.isDeveloperOptionsEnabled(applicationContext)
-                val wifiAdbOn = TesdeckAdbManager.isWirelessDebuggingEnabled(applicationContext)
-                val reason = when {
-                    !devOn -> "개발자 옵션이 꺼져 있습니다. 상단 '권한 설정' 1단계를 먼저 완료해 주세요."
-                    !wifiAdbOn -> "무선 디버깅이 꺼져 있습니다. 개발자 옵션에서 '무선 디버깅'을 켜주세요."
-                    else -> "무선 디버깅 페어링이 필요합니다. 상단 '무선 페어링 시작' 버튼을 눌러 6자리 코드를 입력해 주세요."
-                }
-                fail(reason)
+                markRunning(cfg, certBytes != null, infoJson)
             } catch (t: Throwable) {
                 fail("엔진 시작 실패: ${t.message}")
             }
         }.start()
     }
 
-    private fun bindOrStartShizuku(cfg: ServerConfig) {
-        val svc = remoteService
-        if (svc != null && boundToShizuku) {
-            launchEngineOnShizuku(cfg)
-        } else {
-            try {
-                Shizuku.bindUserService(userServiceArgs, shizukuConnection)
-            } catch (t: Throwable) {
-                fail("Shizuku 바인딩 오류: ${t.message}")
-            }
-        }
-    }
-
-    private fun launchEngineOnShizuku(cfg: ServerConfig) {
+    private fun performCarDisconnectCleanup(autoCfg: CarAutoConfig.Config) {
         Thread {
             try {
-                val svc = remoteService ?: throw IllegalStateException("Shizuku 서비스 미연결")
-                val apkPath = applicationInfo.sourceDir
-                val certBytes = TlsCertManager.readCertBytes(applicationContext)
-                val certPass = if (certBytes != null) TlsCertManager.getTlsPassword(applicationContext) else ""
-                val effectiveTlsPort = if (certBytes != null) cfg.tlsPort else 0
-
-                svc.startServer(
-                    cfg.port,
-                    effectiveTlsPort,
-                    certBytes,
-                    certPass,
-                    cfg.width,
-                    cfg.height,
-                    cfg.dpi,
-                    cfg.fps,
-                    cfg.bitrate,
-                    cfg.mirror,
-                    cfg.decor,
-                    apkPath
-                )
-                val infoJson = svc.serverInfoJson ?: ""
-                activeBackend = EngineBackend.SHIZUKU
-                markRunning(EngineBackend.SHIZUKU, cfg, certBytes != null, infoJson)
+                // 1) Stop local VPN first
+                if (TesdeckVpnService.state.value.active) {
+                    TesdeckVpnService.stop(applicationContext)
+                }
+                // 2) Turn Hotspot OFF and restore Wi-Fi ON via still-running UID 2000 daemon on loopback!
+                val hotspotAct = if (autoCfg.enableHotspotOnConnect) "off" else null
+                val wifiAct = if (autoCfg.restoreWifiOnDisconnect) "on" else null
+                if (hotspotAct != null || wifiAct != null) {
+                    val netRes = TesdeckAdbManager.applyDeviceNetwork(
+                        applicationContext,
+                        wifi = wifiAct,
+                        hotspot = hotspotAct,
+                        port = activePort
+                    )
+                    Log.i("tesdeck", "Car disconnect network restore: $netRes")
+                }
             } catch (t: Throwable) {
-                fail("엔진 시작 실패: ${t.message}")
+                Log.w("tesdeck", "Car disconnect cleanup warning: ${t.message}")
+            } finally {
+                // 3) Shut down daemon and stop service cleanly
+                shutdownAll(preserveError = false)
+                mainHandler.post { stopSelf() }
             }
         }.start()
     }
 
     private fun markRunning(
-        backend: EngineBackend,
         cfg: ServerConfig,
         hasCert: Boolean,
         infoJson: String
@@ -331,7 +333,6 @@ class TesdeckForegroundService : Service() {
         _state.value = ServiceState(
             running = true,
             starting = false,
-            backend = backend,
             port = cfg.port,
             tlsActive = tlsActive,
             tlsPort = effectiveTlsPort,
@@ -347,11 +348,10 @@ class TesdeckForegroundService : Service() {
     }
 
     private fun fail(message: String) {
-        activeBackend = EngineBackend.NONE
+        daemonActive = false
         _state.value = ServiceState(
             running = false,
             starting = false,
-            backend = EngineBackend.NONE,
             statusMessage = "오류 발생",
             lastError = message
         )
@@ -359,11 +359,11 @@ class TesdeckForegroundService : Service() {
     }
 
     private fun shutdownAll(preserveError: Boolean = false) {
-        val backend = activeBackend
+        val wasActive = daemonActive
         val portToStop = activePort
-        activeBackend = EngineBackend.NONE
+        daemonActive = false
 
-        if (!preserveError || backend != EngineBackend.NONE) {
+        if (!preserveError || wasActive) {
             Thread {
                 try {
                     TesdeckAdbManager.stopDaemon(applicationContext, portToStop)
@@ -372,32 +372,17 @@ class TesdeckForegroundService : Service() {
             }.start()
         }
 
-        if (backend == EngineBackend.SHIZUKU || remoteService != null) {
-            try {
-                remoteService?.stopServer()
-            } catch (_: Throwable) {
-            }
-            if (boundToShizuku) {
-                try {
-                    Shizuku.unbindUserService(userServiceArgs, shizukuConnection, true)
-                } catch (_: Throwable) {
-                }
-                boundToShizuku = false
-            }
-            remoteService = null
-        }
-
         if (!preserveError || _state.value.lastError == null) {
             _state.value = ServiceState(
                 running = false,
                 starting = false,
-                backend = EngineBackend.NONE,
                 statusMessage = "중지됨"
             )
         }
     }
 
     override fun onDestroy() {
+        cancelPendingDisconnect()
         shutdownAll(preserveError = true)
         super.onDestroy()
     }

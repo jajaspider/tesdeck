@@ -51,6 +51,9 @@ public final class WebServer {
         JSONObject getServerInfo();
         byte[] getAppIconPng(String packageName);
         default void onShutdownRequested() {}
+        default JSONObject onDeviceControlRequested(String wifi, String data, String hotspot) {
+            return new JSONObject();
+        }
     }
 
     public static final class TlsConfig {
@@ -297,14 +300,7 @@ public final class WebServer {
             }
 
             if ("POST".equalsIgnoreCase(method) && "/api/shutdown".equals(path)) {
-                String hdrToken = headers.get("x-tesdeck-control");
-                boolean isLoopback = socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress();
-                boolean tokenOk = !controlToken.isEmpty() && hdrToken != null
-                        && MessageDigest.isEqual(
-                                controlToken.getBytes(StandardCharsets.UTF_8),
-                                hdrToken.getBytes(StandardCharsets.UTF_8)
-                        );
-                if (isLoopback && tokenOk) {
+                if (isAuthorizedLoopback(socket, headers)) {
                     byte[] okBody = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
                     sendHttp(out, 200, "OK", "application/json; charset=utf-8", okBody, "no-cache");
                     socket.close();
@@ -313,6 +309,21 @@ public final class WebServer {
                     sendHttp(out, 403, "Forbidden", "text/plain", new byte[0], "no-cache");
                     socket.close();
                 }
+                return;
+            }
+
+            if ("POST".equalsIgnoreCase(method) && "/api/device".equals(path)) {
+                if (isAuthorizedLoopback(socket, headers)) {
+                    String wifi = getQueryParam(query, "wifi");
+                    String data = getQueryParam(query, "data");
+                    String hotspot = getQueryParam(query, "hotspot");
+                    JSONObject result = handler.onDeviceControlRequested(wifi, data, hotspot);
+                    byte[] body = result.toString().getBytes(StandardCharsets.UTF_8);
+                    sendHttp(out, 200, "OK", "application/json; charset=utf-8", body, "no-cache");
+                } else {
+                    sendHttp(out, 403, "Forbidden", "text/plain", new byte[0], "no-cache");
+                }
+                socket.close();
                 return;
             }
 
@@ -336,6 +347,16 @@ public final class WebServer {
             } catch (IOException ignored) {
             }
         }
+    }
+
+    private boolean isAuthorizedLoopback(Socket socket, Map<String, String> headers) {
+        String hdrToken = headers.get("x-tesdeck-control");
+        boolean isLoopback = socket.getInetAddress() != null && socket.getInetAddress().isLoopbackAddress();
+        return isLoopback && !controlToken.isEmpty() && hdrToken != null
+                && MessageDigest.isEqual(
+                        controlToken.getBytes(StandardCharsets.UTF_8),
+                        hdrToken.getBytes(StandardCharsets.UTF_8)
+                );
     }
 
     private void handleWebSocket(Socket socket, InputStream in, OutputStream out, String wsKey) throws Exception {

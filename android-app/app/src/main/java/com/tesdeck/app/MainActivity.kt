@@ -2,6 +2,7 @@ package com.tesdeck.app
 
 import android.Manifest
 import android.app.Activity
+import android.bluetooth.BluetoothManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -33,7 +34,6 @@ import com.google.android.material.materialswitch.MaterialSwitch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import rikka.shizuku.Shizuku
 
 class MainActivity : AppCompatActivity() {
 
@@ -67,8 +67,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartPairing: Button
     private lateinit var btnManualPair: Button
     private lateinit var btnTestAdb: Button
-    private lateinit var txtShizukuStatus: TextView
-    private lateinit var btnGrantShizuku: Button
 
     // Server status & controls
     private lateinit var txtServerStatus: TextView
@@ -87,6 +85,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var editVirtualIp: EditText
     private lateinit var btnToggleVpn: Button
 
+    // Phase 4: Car Bluetooth Automation controls
+    private lateinit var switchCarAuto: MaterialSwitch
+    private lateinit var txtCarBtDevice: TextView
+    private lateinit var btnPickCarBt: Button
+    private lateinit var switchCarWifiOff: MaterialSwitch
+    private lateinit var switchCarDataOn: MaterialSwitch
+    private lateinit var switchCarHotspotOn: MaterialSwitch
+    private lateinit var switchCarVpnOn: MaterialSwitch
+
     // Phase 3: Custom HTTPS/WSS TLS controls
     private lateinit var txtTlsStatus: TextView
     private lateinit var editTlsDomain: EditText
@@ -100,6 +107,10 @@ class MainActivity : AppCompatActivity() {
 
     private var primaryCopyUrl: String = "http://localhost:8080"
     private var pendingVpnIp: String = TesdeckVpnService.DEFAULT_VIRTUAL_IP
+    private var selectedCarBtAddress: String = ""
+    private var selectedCarBtName: String = ""
+    private var bindingCarUi: Boolean = false
+
     @Volatile
     private var builtinAdbConnected: Boolean = false
     private var wizardManuallyExpanded: Boolean = false
@@ -110,28 +121,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-        if (requestCode == SHIZUKU_REQ_CODE) {
-            runOnUiThread {
-                refreshPrivilegeUi(probeAdb = false)
-                if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                    Toast.makeText(this, "연결 권한이 허용되었습니다.", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-    }
-
-    private val shizukuBinderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { refreshPrivilegeUi(probeAdb = false) }
-    }
-
-    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { refreshPrivilegeUi(probeAdb = false) }
-    }
-
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* optional notification permission */ }
+
+    private val btPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showCarBluetoothPicker()
+        } else {
+            Toast.makeText(this, "차량 블루투스 기기를 선택하려면 '근처 기기' 권한이 필요합니다.", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val vpnConsentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -183,8 +185,6 @@ class MainActivity : AppCompatActivity() {
         btnStartPairing = findViewById(R.id.btn_start_pairing)
         btnManualPair = findViewById(R.id.btn_manual_pair)
         btnTestAdb = findViewById(R.id.btn_test_adb)
-        txtShizukuStatus = findViewById(R.id.txt_shizuku_status)
-        btnGrantShizuku = findViewById(R.id.btn_grant_shizuku)
 
         txtServerStatus = findViewById(R.id.txt_server_status)
         txtUrls = findViewById(R.id.txt_urls)
@@ -200,6 +200,14 @@ class MainActivity : AppCompatActivity() {
         txtVpnError = findViewById(R.id.txt_vpn_error)
         editVirtualIp = findViewById(R.id.edit_virtual_ip)
         btnToggleVpn = findViewById(R.id.btn_toggle_vpn)
+
+        switchCarAuto = findViewById(R.id.switch_car_auto)
+        txtCarBtDevice = findViewById(R.id.txt_car_bt_device)
+        btnPickCarBt = findViewById(R.id.btn_pick_car_bt)
+        switchCarWifiOff = findViewById(R.id.switch_car_wifi_off)
+        switchCarDataOn = findViewById(R.id.switch_car_data_on)
+        switchCarHotspotOn = findViewById(R.id.switch_car_hotspot_on)
+        switchCarVpnOn = findViewById(R.id.switch_car_vpn_on)
 
         txtTlsStatus = findViewById(R.id.txt_tls_status)
         editTlsDomain = findViewById(R.id.edit_tls_domain)
@@ -217,14 +225,17 @@ class MainActivity : AppCompatActivity() {
             presets.map { it.label }
         )
         spinnerPreset.adapter = adapter
+        val savedPresetIdx = CarAutoConfig.loadLastPresetIndex(this).coerceIn(0, presets.lastIndex)
+        spinnerPreset.setSelection(savedPresetIdx)
 
-        // Restore persisted Phase 3 settings (with optional gitignored BuildConfig defaults)
+        // Restore persisted Phase 3 & Phase 4 settings
         editVirtualIp.setText(TlsCertManager.getVirtualIp(this))
         editTlsDomain.setText(TlsCertManager.getTlsDomain(this))
         editTlsCertUrl.setText(TlsCertManager.getTlsCertUrl(this))
         editTlsCertToken.setText(TlsCertManager.getTlsCertToken(this))
         editTlsPort.setText(TlsCertManager.getTlsPort(this).toString())
         editTlsPassword.setText(TlsCertManager.getTlsPassword(this))
+        restoreCarAutoUi()
 
         btnToggleWizard.setOnClickListener {
             wizardManuallyExpanded = !wizardManuallyExpanded
@@ -234,11 +245,38 @@ class MainActivity : AppCompatActivity() {
         btnStartPairing.setOnClickListener { onStartPairingClicked() }
         btnManualPair.setOnClickListener { showManualPairDialog() }
         btnTestAdb.setOnClickListener { probeBuiltinAdb(showToast = true) }
-        btnGrantShizuku.setOnClickListener { requestShizukuPermission() }
 
         btnCopyUrl.setOnClickListener { copyPrimaryUrl() }
         btnToggleServer.setOnClickListener { onToggleServerClicked() }
         btnToggleVpn.setOnClickListener { onToggleVpnClicked() }
+
+        btnPickCarBt.setOnClickListener { onPickCarBluetoothClicked() }
+        val carSwitchListener = { _: View, _: Boolean ->
+            if (!bindingCarUi) saveCarAutoFromUi()
+        }
+        switchCarAuto.setOnCheckedChangeListener { _, checked ->
+            if (bindingCarUi) return@setOnCheckedChangeListener
+            if (checked && selectedCarBtAddress.isBlank()) {
+                Toast.makeText(this, "먼저 연동할 차량 블루투스 기기를 선택해 주세요.", Toast.LENGTH_SHORT).show()
+                bindingCarUi = true
+                switchCarAuto.isChecked = false
+                bindingCarUi = false
+                onPickCarBluetoothClicked()
+                return@setOnCheckedChangeListener
+            }
+            if (checked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            saveCarAutoFromUi()
+        }
+        switchCarWifiOff.setOnCheckedChangeListener(carSwitchListener)
+        switchCarDataOn.setOnCheckedChangeListener(carSwitchListener)
+        switchCarHotspotOn.setOnCheckedChangeListener(carSwitchListener)
+        switchCarVpnOn.setOnCheckedChangeListener(carSwitchListener)
+
         btnSyncCert.setOnClickListener { triggerRemoteCertSync(force = true) }
         btnImportCert.setOnClickListener {
             certPickerLauncher.launch(arrayOf("application/x-pkcs12", "application/octet-stream", "*/*"))
@@ -263,10 +301,6 @@ class MainActivity : AppCompatActivity() {
             )
         } catch (_: Throwable) {
         }
-
-        Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
-        Shizuku.addBinderReceivedListenerSticky(shizukuBinderReceivedListener)
-        Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -295,7 +329,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Reconcile if detached ADB daemon is already running on loopback
+        // Reconcile if detached daemon is already running on loopback
         lifecycleScope.launch(Dispatchers.IO) {
             TesdeckForegroundService.syncRunningDaemonState(applicationContext)
         }
@@ -318,27 +352,108 @@ class MainActivity : AppCompatActivity() {
             contentResolver.unregisterContentObserver(settingsObserver)
         } catch (_: Throwable) {
         }
-        Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
-        Shizuku.removeBinderReceivedListener(shizukuBinderReceivedListener)
-        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
         super.onDestroy()
+    }
+
+    private fun restoreCarAutoUi() {
+        bindingCarUi = true
+        val cfg = CarAutoConfig.load(this)
+        selectedCarBtAddress = cfg.btAddress
+        selectedCarBtName = cfg.btName
+        switchCarAuto.isChecked = cfg.enabled
+        switchCarWifiOff.isChecked = cfg.disableWifiOnConnect
+        switchCarDataOn.isChecked = cfg.enableDataOnConnect
+        switchCarHotspotOn.isChecked = cfg.enableHotspotOnConnect
+        switchCarVpnOn.isChecked = cfg.enableVpnOnConnect
+        updateCarBtLabel()
+        bindingCarUi = false
+    }
+
+    private fun updateCarBtLabel() {
+        txtCarBtDevice.text = if (selectedCarBtAddress.isNotBlank()) {
+            val label = selectedCarBtName.ifBlank { selectedCarBtAddress }
+            "선택된 차량: $label"
+        } else {
+            "선택된 차량: 없음"
+        }
+    }
+
+    private fun saveCarAutoFromUi() {
+        CarAutoConfig.save(
+            this,
+            CarAutoConfig.Config(
+                enabled = switchCarAuto.isChecked,
+                btAddress = selectedCarBtAddress,
+                btName = selectedCarBtName,
+                disableWifiOnConnect = switchCarWifiOff.isChecked,
+                enableDataOnConnect = switchCarDataOn.isChecked,
+                enableHotspotOnConnect = switchCarHotspotOn.isChecked,
+                enableVpnOnConnect = switchCarVpnOn.isChecked,
+                restoreWifiOnDisconnect = switchCarWifiOff.isChecked,
+                disconnectDelaySec = 10
+            )
+        )
+    }
+
+    private fun onPickCarBluetoothClicked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            return
+        }
+        showCarBluetoothPicker()
+    }
+
+    private fun showCarBluetoothPicker() {
+        val btManager = getSystemService(BluetoothManager::class.java)
+        val adapter = btManager?.adapter
+        if (adapter == null) {
+            Toast.makeText(this, "이 기기에서 블루투스를 사용할 수 없습니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val bonded = try {
+            adapter.bondedDevices?.toList().orEmpty()
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "블루투스 권한이 필요합니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (bonded.isEmpty()) {
+            Toast.makeText(this, "페어링된 블루투스 기기가 없습니다. 먼저 차량과 블루투스를 페어링해 주세요.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val sorted = bonded.sortedBy {
+            val name = try { it.name } catch (_: SecurityException) { null } ?: it.address
+            val isTesla = name.contains("tesla", ignoreCase = true) || name.contains("model", ignoreCase = true)
+            (if (isTesla) "0_" else "1_") + name.lowercase()
+        }
+        val labels = sorted.map { dev ->
+            val name = try { dev.name } catch (_: SecurityException) { null } ?: "이름 없음"
+            "$name (${dev.address})"
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("연동할 차량 블루투스 선택")
+            .setItems(labels) { _, which ->
+                val chosen = sorted[which]
+                selectedCarBtAddress = chosen.address
+                selectedCarBtName = try { chosen.name } catch (_: SecurityException) { null } ?: chosen.address
+                updateCarBtLabel()
+                bindingCarUi = true
+                switchCarAuto.isChecked = true
+                bindingCarUi = false
+                saveCarAutoFromUi()
+                Toast.makeText(this, "차량 연동 설정됨: $selectedCarBtName", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("취소", null)
+            .show()
     }
 
     private fun refreshPrivilegeUi(probeAdb: Boolean) {
         val devEnabled = TesdeckAdbManager.isDeveloperOptionsEnabled(this)
         val wirelessEnabled = TesdeckAdbManager.isWirelessDebuggingEnabled(this)
         val pairedBefore = TesdeckAdbManager.isPairedBefore(this)
-
-        val shizukuAlive = try {
-            Shizuku.pingBinder()
-        } catch (_: Throwable) {
-            false
-        }
-        val shizukuGranted = shizukuAlive && try {
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
-        } catch (_: Throwable) {
-            false
-        }
 
         txtStepDev.text = if (devEnabled) "1. 개발자 옵션: ✅ 켜짐" else "1. 개발자 옵션: ⬜ 미활성"
         txtStepDev.setTextColor(if (devEnabled) 0xFF22C55E.toInt() else 0xFFF59E0B.toInt())
@@ -360,7 +475,7 @@ class MainActivity : AppCompatActivity() {
 
         btnOpenSettingsStep.text = if (devEnabled) "개발자 옵션 열기" else "휴대전화 정보 열기"
 
-        val ready = builtinAdbConnected || shizukuGranted || (devEnabled && wirelessEnabled && pairedBefore)
+        val ready = builtinAdbConnected || (devEnabled && wirelessEnabled && pairedBefore)
 
         // Collapse wizard automatically once pairing/connection is ready; allow manual expand via '재설정'
         if (ready && !wizardManuallyExpanded) {
@@ -375,12 +490,7 @@ class MainActivity : AppCompatActivity() {
 
         // Progressive step disclosure: show only the actionable button for the current step
         when {
-            !devEnabled -> {
-                btnOpenSettingsStep.visibility = View.VISIBLE
-                btnStartPairing.visibility = View.GONE
-                btnManualPair.visibility = View.GONE
-            }
-            !wirelessEnabled -> {
+            !devEnabled || !wirelessEnabled -> {
                 btnOpenSettingsStep.visibility = View.VISIBLE
                 btnStartPairing.visibility = View.GONE
                 btnManualPair.visibility = View.GONE
@@ -408,7 +518,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         when {
-            builtinAdbConnected || shizukuGranted -> {
+            builtinAdbConnected -> {
                 txtPrivilegeStatus.text = "✅ 준비 완료 — 기기 연결됨"
                 txtPrivilegeStatus.setTextColor(0xFF22C55E.toInt())
             }
@@ -430,10 +540,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Keep legacy privilege row hidden from UI
-        txtShizukuStatus.visibility = View.GONE
-        btnGrantShizuku.visibility = View.GONE
-
         if (probeAdb && (wirelessEnabled || pairedBefore)) {
             probeBuiltinAdb(showToast = false)
         }
@@ -454,7 +560,7 @@ class MainActivity : AppCompatActivity() {
             if (showToast) {
                 Toast.makeText(
                     this@MainActivity,
-                    if (ok) "내장 무선 ADB 연결 확인됨!" else "무선 ADB 미연결 — 무선 디버깅 ON 및 페어링을 확인해 주세요.",
+                    if (ok) "무선 디버깅 연결 확인됨!" else "미연결 — 무선 디버깅 ON 및 페어링을 확인해 주세요.",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -559,6 +665,7 @@ class MainActivity : AppCompatActivity() {
                     result.onSuccess { ok ->
                         if (ok) {
                             AdbPairingService.stop(this@MainActivity)
+                            wizardManuallyExpanded = false
                             probeBuiltinAdb(showToast = false)
                             Toast.makeText(this@MainActivity, "페어링 성공! 이제 tesdeck을 시작할 수 있습니다.", Toast.LENGTH_LONG).show()
                         } else {
@@ -655,18 +762,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestShizukuPermission() {
-        try {
-            if (!Shizuku.pingBinder()) {
-                Toast.makeText(this, "Shizuku가 실행 중이 아닙니다.", Toast.LENGTH_SHORT).show()
-                return
-            }
-            Shizuku.requestPermission(SHIZUKU_REQ_CODE)
-        } catch (t: Throwable) {
-            Toast.makeText(this, "Shizuku 권한 요청 오류: ${t.message}", Toast.LENGTH_LONG).show()
-        }
-    }
-
     private fun onToggleVpnClicked() {
         val current = TesdeckVpnService.state.value
         if (current.active) {
@@ -700,7 +795,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val preset = presets.getOrElse(spinnerPreset.selectedItemPosition) { presets[0] }
+        val presetIdx = spinnerPreset.selectedItemPosition.coerceIn(0, presets.lastIndex)
+        val preset = presets[presetIdx]
         val port = editPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8080
         val tlsPort = editTlsPort.text.toString().trim().toIntOrNull()?.coerceIn(1024, 65535) ?: 8443
         saveTlsInputsFromUi()
@@ -716,6 +812,7 @@ class MainActivity : AppCompatActivity() {
             mirror = switchMirror.isChecked,
             decor = switchDecor.isChecked
         )
+        CarAutoConfig.saveLastServerConfig(this, presetIdx, cfg)
         TesdeckForegroundService.start(this, cfg)
     }
 
@@ -800,7 +897,7 @@ class MainActivity : AppCompatActivity() {
         if (srv.tlsActive && domain.isNotBlank() && !vpn.active) {
             lines.add("HTTPS (TLS): https://$domain:$tlsPort")
         }
-        lines.add("ADB Local: http://localhost:$port")
+        lines.add("Local: http://localhost:$port")
 
         txtUrls.text = lines.joinToString("\n")
         primaryCopyUrl = preferred ?: "http://localhost:$port"
@@ -810,9 +907,5 @@ class MainActivity : AppCompatActivity() {
         val cm = getSystemService(ClipboardManager::class.java)
         cm.setPrimaryClip(ClipData.newPlainText("tesdeck_url", primaryCopyUrl))
         Toast.makeText(this, "주소 복사됨: $primaryCopyUrl", Toast.LENGTH_SHORT).show()
-    }
-
-    companion object {
-        private const val SHIZUKU_REQ_CODE = 2001
     }
 }
