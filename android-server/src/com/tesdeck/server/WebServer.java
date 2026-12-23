@@ -129,7 +129,7 @@ public final class WebServer {
     public void start() throws IOException {
         serverSocket = new ServerSocket();
         serverSocket.setReuseAddress(true);
-        serverSocket.bind(new InetSocketAddress("0.0.0.0", port));
+        serverSocket.bind(new InetSocketAddress("0.0.0.0", port), 256);
         running.set(true);
 
         executor.submit(() -> {
@@ -168,7 +168,7 @@ public final class WebServer {
 
             SSLServerSocket sslSock = (SSLServerSocket) ssf.createServerSocket();
             sslSock.setReuseAddress(true);
-            sslSock.bind(new InetSocketAddress("0.0.0.0", cfg.port));
+            sslSock.bind(new InetSocketAddress("0.0.0.0", cfg.port), 256);
             tlsServerSocket = sslSock;
             tlsActive = true;
 
@@ -429,7 +429,12 @@ public final class WebServer {
         for (String pair : pairs) {
             int eq = pair.indexOf('=');
             if (eq > 0 && key.equals(pair.substring(0, eq))) {
-                return pair.substring(eq + 1);
+                String raw = pair.substring(eq + 1);
+                try {
+                    return java.net.URLDecoder.decode(raw, "UTF-8");
+                } catch (Exception ignored) {
+                    return raw;
+                }
             }
         }
         return null;

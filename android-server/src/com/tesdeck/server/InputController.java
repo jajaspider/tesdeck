@@ -73,6 +73,7 @@ public final class InputController {
     private final Map<Integer, PointerState> pointers = new LinkedHashMap<>();
     private final Map<String, byte[]> iconCache = new ConcurrentHashMap<>();
     private final Map<String, String> labelCache = new ConcurrentHashMap<>();
+    private final Map<String, Integer> launcherIconResCache = new ConcurrentHashMap<>();
     private final Object iconRenderLock = new Object();
     private final Deque<String> recentPackages = new ArrayDeque<>();
     private long downTimeMs = 0L;
@@ -606,11 +607,12 @@ public final class InputController {
 
     /**
      * Renders an installed app's static launcher icon to a cached 96x96 PNG.
-     * Loads directly from ApplicationInfo resources first to avoid OEM dynamic LiveIconLoader
-     * hooks (e.g., Samsung Clock/Calendar) that call system Settings providers under app_process.
+     * Prefers the launcher Activity's icon resource over ApplicationInfo.icon and loads directly
+     * from package resources first to avoid OEM dynamic LiveIconLoader hooks (e.g., Samsung
+     * Clock/Calendar) that call system Settings providers under app_process.
      */
     public byte[] getAppIconPng(String packageName) {
-        if (packageName == null || !packageName.matches("[a-zA-Z0-9._]+")) {
+        if (packageName == null || !packageName.matches("[a-zA-Z0-9._-]+")) {
             return null;
         }
         byte[] cached = iconCache.get(packageName);
@@ -625,37 +627,123 @@ public final class InputController {
             try {
                 PackageManager pm = FakeContext.get().getPackageManager();
                 ApplicationInfo ai = pm.getApplicationInfo(packageName, 0);
-                Drawable drawable = null;
-                if (ai.icon != 0) {
-                    try {
-                        android.content.res.Resources res = pm.getResourcesForApplication(ai);
-                        drawable = res.getDrawableForDensity(
-                                ai.icon, android.util.DisplayMetrics.DENSITY_XXHIGH, null
-                        );
-                    } catch (Throwable ignored) {
+                Integer launcherResId = launcherIconResCache.get(packageName);
+
+                int[] candidateResIds = new int[]{
+                        launcherResId != null ? launcherResId : 0,
+                        ai.icon
+                };
+
+                byte[] png = null;
+                boolean triedUnbadged = false;
+                try {
+                    android.content.res.Resources res = pm.getResourcesForApplication(ai);
+                    for (int i = 0; i < candidateResIds.length && png == null; i++) {
+                        int resId = candidateResIds[i];
+                        if (resId == 0) continue;
+                        if (i == 1 && resId == candidateResIds[0]) continue;
+                        Drawable d = loadDrawableFromResources(res, resId);
+                        if (d != null) {
+                            png = renderDrawableToPng(d);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+
+                if (png == null) {
+                    triedUnbadged = true;
+                    Drawable d = ai.loadUnbadgedIcon(pm);
+                    if (d != null) {
+                        png = renderDrawableToPng(d);
                     }
                 }
-                if (drawable == null) {
-                    drawable = ai.loadUnbadgedIcon(pm);
+
+                if (png == null && !triedUnbadged) {
+                    Drawable d = pm.getDefaultActivityIcon();
+                    if (d != null) {
+                        png = renderDrawableToPng(d);
+                    }
                 }
-                if (drawable == null) {
-                    return null;
+
+                if (png != null && png.length > 0) {
+                    iconCache.put(packageName, png);
+                    return png;
                 }
-                Bitmap bmp = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888);
-                Canvas canvas = new Canvas(bmp);
-                drawable.setBounds(0, 0, ICON_SIZE_PX, ICON_SIZE_PX);
-                drawable.draw(canvas);
-                ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
-                bmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
-                bmp.recycle();
-                byte[] png = baos.toByteArray();
-                iconCache.put(packageName, png);
-                return png;
+                return null;
             } catch (Throwable t) {
                 System.err.println("[tesdeck] getAppIconPng(" + packageName + ") error: " + t.getMessage());
                 return null;
             }
         }
+    }
+
+    private static Drawable loadDrawableFromResources(android.content.res.Resources res, int resId) {
+        try {
+            Drawable d = res.getDrawableForDensity(resId, android.util.DisplayMetrics.DENSITY_XXHIGH, null);
+            if (d != null) return d;
+        } catch (Throwable ignored) {
+        }
+        try {
+            return res.getDrawable(resId, null);
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static byte[] renderDrawableToPng(Drawable drawable) {
+        Bitmap bmp = null;
+        try {
+            bmp = Bitmap.createBitmap(ICON_SIZE_PX, ICON_SIZE_PX, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bmp);
+
+            int iw = drawable.getIntrinsicWidth();
+            int ih = drawable.getIntrinsicHeight();
+            int left = 0;
+            int top = 0;
+            int right = ICON_SIZE_PX;
+            int bottom = ICON_SIZE_PX;
+            if (iw > 0 && ih > 0 && iw != ih) {
+                float scale = Math.min((float) ICON_SIZE_PX / iw, (float) ICON_SIZE_PX / ih);
+                int drawW = Math.max(1, Math.round(iw * scale));
+                int drawH = Math.max(1, Math.round(ih * scale));
+                left = (ICON_SIZE_PX - drawW) / 2;
+                top = (ICON_SIZE_PX - drawH) / 2;
+                right = left + drawW;
+                bottom = top + drawH;
+            }
+
+            drawable.setBounds(left, top, right, bottom);
+            drawable.draw(canvas);
+
+            // Reject completely transparent/blank renders so callers can try the next fallback
+            if (!hasVisiblePixels(bmp)) {
+                return null;
+            }
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(4096);
+            bmp.compress(Bitmap.CompressFormat.PNG, 100, baos);
+            return baos.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (bmp != null) {
+                bmp.recycle();
+            }
+        }
+    }
+
+    private static boolean hasVisiblePixels(Bitmap bmp) {
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        int step = 4;
+        for (int y = 0; y < h; y += step) {
+            for (int x = 0; x < w; x += step) {
+                if ((bmp.getPixel(x, y) >>> 24) > 8) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private String resolveLauncherComponent(String packageName) {
@@ -689,8 +777,14 @@ public final class InputController {
                 String pkg = ri.activityInfo.packageName;
                 if (!seen.add(pkg)) continue;
                 CharSequence labelCs = ri.loadLabel(pm);
-                String label = labelCs != null ? labelCs.toString() : pkg;
+                String rawLabel = labelCs != null ? labelCs.toString() : pkg;
+                String label = rawLabel.replaceAll("[\\s\\u00A0]+", " ").trim();
+                if (label.isEmpty()) label = pkg;
                 labelCache.put(pkg, label);
+                int iconRes = ri.activityInfo.getIconResource();
+                if (iconRes != 0) {
+                    launcherIconResCache.put(pkg, iconRes);
+                }
 
                 JSONObject item = new JSONObject();
                 item.put("package", pkg);

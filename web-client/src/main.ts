@@ -109,8 +109,53 @@ function getApiBase(): string {
   return '';
 }
 
-function getIconUrl(pkg: string): string {
-  return `${getApiBase()}/api/icon?pkg=${encodeURIComponent(pkg)}`;
+function getIconUrl(pkg: string, retry = 0): string {
+  const base = `${getApiBase()}/api/icon?pkg=${encodeURIComponent(pkg)}`;
+  return retry > 0 ? `${base}&r=${retry}` : base;
+}
+
+const FALLBACK_COLORS = ['#2563eb', '#0891b2', '#059669', '#d97706', '#dc2626', '#7c3aed', '#db2777'];
+
+function buildMonogramSvgDataUrl(label: string, pkg: string): string {
+  const ch = (label.trim() || pkg.trim() || '?').slice(0, 1).toUpperCase();
+  let hash = 0;
+  for (let i = 0; i < pkg.length; i++) {
+    hash = ((hash << 5) - hash + pkg.charCodeAt(i)) | 0;
+  }
+  const bg = FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
+  const safeCh = ch.replace(/[<>&"']/g, '?');
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96">` +
+    `<rect width="96" height="96" rx="22" fill="${bg}"/>` +
+    `<text x="48" y="61" text-anchor="middle" fill="#ffffff" font-family="sans-serif" font-size="44" font-weight="700">${safeCh}</text>` +
+    `</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function createAppIconImg(pkg: string, label: string, className?: string): HTMLImageElement {
+  const img = document.createElement('img');
+  if (className) img.className = className;
+  img.alt = '';
+  img.loading = 'lazy';
+  img.decoding = 'async';
+
+  let retryCount = 0;
+  let retryTimer: number | null = null;
+  img.onerror = () => {
+    if (retryCount < 2) {
+      retryCount++;
+      const delayMs = retryCount === 1 ? 500 : 1500;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      retryTimer = window.setTimeout(() => {
+        img.src = getIconUrl(pkg, retryCount);
+      }, delayMs);
+    } else {
+      img.onerror = null;
+      img.src = buildMonogramSvgDataUrl(label, pkg);
+    }
+  };
+  img.src = getIconUrl(pkg);
+  return img;
 }
 
 const decoder = new HybridH264Decoder(canvasHost, {
@@ -310,11 +355,7 @@ function renderRecents(): void {
       sendJson({ type: 'close_app', package: app.package });
     };
 
-    const img = document.createElement('img');
-    img.className = 'recent-icon';
-    img.src = getIconUrl(app.package);
-    img.alt = app.label;
-    img.loading = 'lazy';
+    const img = createAppIconImg(app.package, app.label, 'recent-icon');
 
     const label = document.createElement('div');
     label.className = 'recent-label';
@@ -337,7 +378,19 @@ function renderRecents(): void {
   }
 }
 
+let lastAppsRenderKey = '';
+
 function renderApps(): void {
+  const query = appSearch.value.trim().toLowerCase();
+  const filtered = appsCache.filter(
+    (a) => !query || a.label.toLowerCase().includes(query) || a.package.toLowerCase().includes(query)
+  );
+  const renderKey = `${query}::${appsCache.map((a) => `${a.package}=${a.label}`).join('|')}`;
+  if (renderKey === lastAppsRenderKey) {
+    return;
+  }
+  lastAppsRenderKey = renderKey;
+
   const installedSet = new Set(appsCache.map((a) => a.package));
   appQuickList.innerHTML = '';
   for (const qp of PRIORITY_PACKAGES) {
@@ -345,10 +398,7 @@ function renderApps(): void {
     const chip = document.createElement('button');
     chip.className = 'quick-chip';
 
-    const img = document.createElement('img');
-    img.src = getIconUrl(qp.pkg);
-    img.alt = qp.label;
-    img.loading = 'lazy';
+    const img = createAppIconImg(qp.pkg, qp.label);
 
     const span = document.createElement('span');
     span.textContent = qp.label;
@@ -362,21 +412,12 @@ function renderApps(): void {
     appQuickList.appendChild(chip);
   }
 
-  const query = appSearch.value.trim().toLowerCase();
-  const filtered = appsCache.filter(
-    (a) => !query || a.label.toLowerCase().includes(query) || a.package.toLowerCase().includes(query)
-  );
-
   appListEl.innerHTML = '';
   for (const app of filtered) {
     const btn = document.createElement('button');
     btn.className = 'app-item';
 
-    const img = document.createElement('img');
-    img.className = 'app-icon';
-    img.src = getIconUrl(app.package);
-    img.alt = app.label;
-    img.loading = 'lazy';
+    const img = createAppIconImg(app.package, app.label, 'app-icon');
 
     const meta = document.createElement('div');
     meta.className = 'app-meta';
@@ -463,6 +504,7 @@ btnApps.addEventListener('click', () => {
 });
 
 btnAppsRefresh.addEventListener('click', () => {
+  lastAppsRenderKey = '';
   sendJson({ type: 'list_apps' });
 });
 
