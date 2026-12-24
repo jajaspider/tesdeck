@@ -18,6 +18,7 @@ object CarAutoConfig {
     private const val KEY_ENABLE_VPN = "car_enable_vpn"
     private const val KEY_RESTORE_WIFI = "car_restore_wifi"
     private const val KEY_DISCONNECT_DELAY_SEC = "car_disconnect_delay_sec"
+    private const val KEY_LAST_AUTO_STATUS = "car_last_auto_status"
 
     private const val KEY_PRESET_INDEX = "server_preset_index"
     private const val KEY_PORT = "server_port"
@@ -89,6 +90,14 @@ object CarAutoConfig {
 
     fun loadLastPresetIndex(context: Context): Int =
         prefs(context).getInt(KEY_PRESET_INDEX, 0)
+
+    fun saveLastAutoStatus(context: Context, message: String) {
+        val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+        prefs(context).edit().putString(KEY_LAST_AUTO_STATUS, "[$ts] $message").apply()
+    }
+
+    fun getLastAutoStatus(context: Context): String =
+        prefs(context).getString(KEY_LAST_AUTO_STATUS, "") ?: ""
 
     fun loadLastServerConfig(context: Context): TesdeckForegroundService.ServerConfig {
         val p = prefs(context)

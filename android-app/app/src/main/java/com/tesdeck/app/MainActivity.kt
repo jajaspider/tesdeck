@@ -8,11 +8,13 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.view.View
@@ -95,6 +97,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var switchCarDataOn: MaterialSwitch
     private lateinit var switchCarHotspotOn: MaterialSwitch
     private lateinit var switchCarVpnOn: MaterialSwitch
+    private lateinit var txtCarBgStatus: TextView
+    private lateinit var btnBatteryExempt: Button
+    private lateinit var txtCarStandbyStatus: TextView
+    private lateinit var txtCarLastStatus: TextView
 
     // Phase 3: Custom HTTPS/WSS TLS controls
     private lateinit var txtTlsStatus: TextView
@@ -225,6 +231,10 @@ class MainActivity : AppCompatActivity() {
         switchCarDataOn = findViewById(R.id.switch_car_data_on)
         switchCarHotspotOn = findViewById(R.id.switch_car_hotspot_on)
         switchCarVpnOn = findViewById(R.id.switch_car_vpn_on)
+        txtCarBgStatus = findViewById(R.id.txt_car_bg_status)
+        btnBatteryExempt = findViewById(R.id.btn_battery_exempt)
+        txtCarStandbyStatus = findViewById(R.id.txt_car_standby_status)
+        txtCarLastStatus = findViewById(R.id.txt_car_last_status)
 
         txtTlsStatus = findViewById(R.id.txt_tls_status)
         editTlsDomain = findViewById(R.id.edit_tls_domain)
@@ -277,6 +287,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnPickCarBt.setOnClickListener { onPickCarBluetoothClicked() }
+        btnBatteryExempt.setOnClickListener { requestBatteryOptimizationExemption() }
         val carSwitchListener = { _: View, _: Boolean ->
             if (!bindingCarUi) saveCarAutoFromUi()
         }
@@ -295,6 +306,9 @@ class MainActivity : AppCompatActivity() {
                 != PackageManager.PERMISSION_GRANTED
             ) {
                 btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+            if (checked && !isIgnoringBatteryOptimizations()) {
+                requestBatteryOptimizationExemption()
             }
             saveCarAutoFromUi()
         }
@@ -369,6 +383,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPrivilegeUi(probeAdb = true)
+        refreshCarAutoStatusUi()
         updateTlsUi()
         renderUrls()
     }
@@ -401,6 +416,65 @@ class MainActivity : AppCompatActivity() {
             "선택된 차량: $label"
         } else {
             "선택된 차량: 없음"
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(PowerManager::class.java) ?: return false
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        if (isIgnoringBatteryOptimizations()) {
+            Toast.makeText(this, "이미 배터리 최적화 제외(제한 없음)가 허용되어 있습니다.", Toast.LENGTH_SHORT).show()
+            refreshCarAutoStatusUi()
+            return
+        }
+        try {
+            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: Throwable) {
+                Toast.makeText(this, "설정 › 애플리케이션 › tesdeck › 배터리에서 '제한 없음'으로 설정해 주세요.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun refreshCarAutoStatusUi() {
+        val bgExempt = isIgnoringBatteryOptimizations()
+        if (bgExempt) {
+            txtCarBgStatus.text = "✅ 백그라운드 실행: 허용됨 (절전 제외)"
+            txtCarBgStatus.setTextColor(0xFF22C55E.toInt())
+            btnBatteryExempt.visibility = View.GONE
+        } else {
+            txtCarBgStatus.text = "⚠️ 백그라운드 절전 제외 필요 (미허용 시 자동 시작 차단)"
+            txtCarBgStatus.setTextColor(0xFFF59E0B.toInt())
+            btnBatteryExempt.visibility = View.VISIBLE
+        }
+
+        val last = CarAutoConfig.getLastAutoStatus(this)
+        if (last.isNotBlank()) {
+            txtCarLastStatus.visibility = View.VISIBLE
+            txtCarLastStatus.text = "최근 자동화: $last"
+        } else {
+            txtCarLastStatus.visibility = View.GONE
+        }
+
+        lifecycleScope.launch {
+            val standbyAlive = withContext(Dispatchers.IO) {
+                TesdeckAdbManager.isStandbyDaemonAlive(applicationContext)
+            }
+            if (standbyAlive) {
+                txtCarStandbyStatus.text = "✅ 오프라인 자동 시작 대기 중 (Wi-Fi 없이도 승차 자동화 가능)"
+                txtCarStandbyStatus.setTextColor(0xFF22C55E.toInt())
+            } else {
+                txtCarStandbyStatus.text = "ℹ️ Wi-Fi 연결 상태에서 'tesdeck 시작'을 1회 실행하면 이후 오프라인 자동 시작이 활성화됩니다"
+                txtCarStandbyStatus.setTextColor(0xFF98A2B3.toInt())
+            }
         }
     }
 
@@ -470,6 +544,9 @@ class MainActivity : AppCompatActivity() {
                 switchCarAuto.isChecked = true
                 bindingCarUi = false
                 saveCarAutoFromUi()
+                if (!isIgnoringBatteryOptimizations()) {
+                    requestBatteryOptimizationExemption()
+                }
                 Toast.makeText(this, "차량 연동 설정됨: $selectedCarBtName", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("취소", null)
@@ -883,6 +960,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnToggleServer.isEnabled = !state.starting
         renderUrls()
+        refreshCarAutoStatusUi()
     }
 
     private fun renderVpnState(vpn: TesdeckVpnService.VpnState) {

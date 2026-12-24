@@ -72,6 +72,7 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
         private const val KEY_ADB_PAIRED = "adb_paired_ok"
         private const val KEY_CONTROL_TOKEN = "adb_control_token"
         private const val KEY_ACTIVE_PORT = "adb_active_port"
+        const val CONTROL_PORT = 18080
 
         @Volatile
         private var instance: TesdeckAdbManager? = null
@@ -222,8 +223,97 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
         }
 
         /**
+         * Checks whether the UID 2000 Standby helper process is already alive on 127.0.0.1:18080.
+         * When true, tesdeck can resume streaming and toggle Wi-Fi/Data/Hotspot completely offline
+         * (no Wi-Fi or Wireless ADB required).
+         */
+        fun isStandbyDaemonAlive(context: Context): Boolean {
+            val token = getControlToken(context)
+            if (token.isEmpty()) return false
+            return try {
+                val conn = (URL("http://127.0.0.1:$CONTROL_PORT/api/status").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 900
+                    readTimeout = 900
+                    setRequestProperty("X-Tesdeck-Control", token)
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return false
+                    val body = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    if (!body.contains("\"standbyAlive\":true")) return false
+                    val obj = JSONObject(body)
+                    val daemonApk = obj.optString("apkPath", "")
+                    daemonApk.isEmpty() || daemonApk == context.applicationInfo.sourceDir
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        /**
+         * Starts/restarts the VirtualDisplay engine inside the already-running UID 2000 Standby daemon
+         * via loopback HTTP (works with Wi-Fi OFF / cellular LTE/5G in parking lots).
+         */
+        fun resumeStandbyEngine(
+            context: Context,
+            cfg: TesdeckForegroundService.ServerConfig,
+            certBytes: ByteArray?,
+            certPass: String
+        ): String? {
+            if (!isStandbyDaemonAlive(context)) return null
+            val token = getControlToken(context)
+            if (token.isEmpty()) return null
+            val payload = JSONObject().apply {
+                put("port", cfg.port)
+                put("tlsPort", if (certBytes != null && certBytes.isNotEmpty()) cfg.tlsPort else 0)
+                if (certBytes != null && certBytes.isNotEmpty()) {
+                    put("tlsCertBase64", Base64.encodeToString(certBytes, Base64.NO_WRAP))
+                    put("tlsPassword", certPass)
+                }
+                put("width", cfg.width)
+                put("height", cfg.height)
+                put("dpi", cfg.dpi)
+                put("fps", cfg.fps)
+                put("bitrate", cfg.bitrate)
+                put("mirror", cfg.mirror)
+                put("decor", cfg.decor)
+                put("apkPath", context.applicationInfo.sourceDir)
+                put("controlToken", token)
+            }
+            val bodyBytes = payload.toString().toByteArray(StandardCharsets.UTF_8)
+            return try {
+                val conn = (URL("http://127.0.0.1:$CONTROL_PORT/api/engine/start").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    connectTimeout = 2000
+                    readTimeout = 8000
+                    setRequestProperty("X-Tesdeck-Control", token)
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setFixedLengthStreamingMode(bodyBytes.size)
+                }
+                try {
+                    conn.outputStream.use { it.write(bodyBytes) }
+                    if (conn.responseCode !in 200..299) return null
+                    val resp = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                    if (resp.contains("\"running\":true")) {
+                        saveControlSession(context, cfg.port, token)
+                        resp
+                    } else {
+                        null
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        /**
          * Invokes the running UID 2000 daemon's authenticated loopback /api/device endpoint to toggle
-         * Galaxy Wi-Fi / Mobile Data / Mobile Hotspot (works even after Wi-Fi / ADB is turned off!).
+         * Galaxy Wi-Fi / Mobile Data / Mobile Hotspot (works even in Standby and when Wi-Fi / ADB is off!).
          */
         fun applyDeviceNetwork(
             context: Context,
@@ -239,46 +329,91 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
             if (!data.isNullOrBlank()) params.add("data=$data")
             if (!hotspot.isNullOrBlank()) params.add("hotspot=$hotspot")
             if (params.isEmpty()) return null
-            val urlStr = "http://127.0.0.1:$port/api/device?${params.joinToString("&")}"
-            return try {
-                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    connectTimeout = 2000
-                    readTimeout = 8000
-                    setRequestProperty("X-Tesdeck-Control", token)
-                }
+            val query = params.joinToString("&")
+
+            // Prefer the persistent Standby Control Port (18080), fall back to main engine port
+            val urls = listOf(
+                "http://127.0.0.1:$CONTROL_PORT/api/device?$query",
+                "http://127.0.0.1:$port/api/device?$query"
+            )
+            for (urlStr in urls) {
                 try {
-                    if (conn.responseCode !in 200..299) return null
-                    conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-                } finally {
-                    conn.disconnect()
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 2000
+                        readTimeout = 9000
+                        setRequestProperty("X-Tesdeck-Control", token)
+                    }
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            return conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
-                null
             }
+            return null
         }
 
         /**
-         * Cleanly stops a running ADB-launched tesdeck engine via its authenticated loopback endpoint,
-         * with an optional ADB pkill fallback if loopback shutdown fails.
+         * Stops VirtualDisplay, MediaCodec, and external HTTP/HTTPS listeners while keeping the
+         * lightweight UID 2000 Standby helper alive on 127.0.0.1:18080 (0% CPU) so future offline
+         * Bluetooth car connects can start hotspot & streaming without Wi-Fi / Wireless ADB.
+         */
+        fun standbyDaemon(context: Context, port: Int = getActivePort(context)) {
+            val token = getControlToken(context)
+            if (token.isNotEmpty()) {
+                try {
+                    val conn = (URL("http://127.0.0.1:$CONTROL_PORT/api/engine/stop").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 1500
+                        readTimeout = 2000
+                        setRequestProperty("X-Tesdeck-Control", token)
+                    }
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            return
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            // Fallback for older daemon without Standby control port
+            stopDaemon(context, port)
+        }
+
+        /**
+         * Cleanly kills a running ADB-launched tesdeck daemon completely.
          */
         fun stopDaemon(context: Context, port: Int = getActivePort(context)) {
             val token = getControlToken(context)
             var stoppedViaLoopback = false
             if (token.isNotEmpty()) {
-                try {
-                    val conn = (URL("http://127.0.0.1:$port/api/shutdown").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        connectTimeout = 1500
-                        readTimeout = 1500
-                        setRequestProperty("X-Tesdeck-Control", token)
-                    }
+                for (urlStr in listOf(
+                    "http://127.0.0.1:$CONTROL_PORT/api/kill",
+                    "http://127.0.0.1:$port/api/shutdown"
+                )) {
                     try {
-                        stoppedViaLoopback = conn.responseCode in 200..299
-                    } finally {
-                        conn.disconnect()
+                        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            connectTimeout = 1200
+                            readTimeout = 1200
+                            setRequestProperty("X-Tesdeck-Control", token)
+                        }
+                        try {
+                            if (conn.responseCode in 200..299) {
+                                stoppedViaLoopback = true
+                                break
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                    } catch (_: Throwable) {
                     }
-                } catch (_: Throwable) {
                 }
             }
             if (!stoppedViaLoopback) {
@@ -292,8 +427,9 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
         }
 
         /**
-         * Launches com.tesdeck.server.ServerMain directly from this APK as a detached UID 2000 daemon
-         * via built-in Wireless ADB.
+         * Launches com.tesdeck.server.ServerMain directly from this APK as a detached UID 2000 daemon.
+         * Fast-path: if the UID 2000 Standby helper is already alive on 127.0.0.1:18080, resumes
+         * immediately via loopback HTTP (works with Wi-Fi OFF / no Wireless ADB!).
          */
         fun launchTesdeckDaemon(
             context: Context,
@@ -301,9 +437,12 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
             certBytes: ByteArray?,
             certPass: String
         ): String {
+            // Fast-path: resume already-alive UID 2000 Standby daemon (works offline on cellular!)
+            resumeStandbyEngine(context, cfg, certBytes, certPass)?.let { return it }
+
             if (!ensureConnected(context, 5000L)) {
                 throw IllegalStateException(
-                    "무선 디버깅에 연결할 수 없습니다. 개발자 옵션에서 '무선 디버깅'을 켜고 페어링을 완료해 주세요."
+                    "무선 디버깅에 연결할 수 없습니다. Wi-Fi 연결 상태에서 'tesdeck 시작'을 1회 실행하면 이후 오프라인에서도 자동 시작됩니다."
                 )
             }
 
@@ -321,6 +460,7 @@ class TesdeckAdbManager private constructor(appContext: Context) : AbsAdbConnect
             val apkPath = context.applicationInfo.sourceDir
             val payload = JSONObject().apply {
                 put("port", cfg.port)
+                put("controlPort", CONTROL_PORT)
                 put("tlsPort", if (certBytes != null) cfg.tlsPort else 0)
                 if (certBytes != null && certBytes.isNotEmpty()) {
                     put("tlsCertBase64", Base64.encodeToString(certBytes, Base64.NO_WRAP))

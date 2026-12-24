@@ -1,6 +1,7 @@
 package com.tesdeck.server;
 
 import android.content.Context;
+import android.os.IBinder;
 
 import org.json.JSONObject;
 
@@ -13,6 +14,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * Privileged (UID 2000 shell) Galaxy/Android network controller invoked exclusively via
@@ -91,10 +93,33 @@ public final class DeviceNetworkController {
         return runCmd("/system/bin/cmd", "phone", "data", enabled ? "enable" : "disable");
     }
 
+    private static Object obtainTetheringManager() throws Exception {
+        Context ctx = FakeContext.get();
+        // Construct TetheringManager directly with FakeContext so getOpPackageName() is "com.android.shell"
+        // (matching UID 2000). ctx.getSystemService("tethering") delegates to systemContext ("android"),
+        // which Android 14-17 TetheringService rejects with TETHER_ERROR_NO_CHANGE_TETHERING_PERMISSION (14).
+        try {
+            Class<?> tmClass = Class.forName("android.net.TetheringManager");
+            Class<?> smClass = Class.forName("android.os.ServiceManager");
+            Method getSvc = smClass.getMethod("getService", String.class);
+            Supplier<IBinder> supplier = () -> {
+                try {
+                    return (IBinder) getSvc.invoke(null, "tethering");
+                } catch (Throwable t) {
+                    throw new RuntimeException(t);
+                }
+            };
+            Constructor<?> ctor = tmClass.getDeclaredConstructor(Context.class, Supplier.class);
+            ctor.setAccessible(true);
+            return ctor.newInstance(ctx, supplier);
+        } catch (Throwable ignored) {
+            return ctx.getSystemService("tethering");
+        }
+    }
+
     public static String setHotspotEnabled(boolean enabled) {
         try {
-            Context ctx = FakeContext.get();
-            Object tm = ctx.getSystemService("tethering");
+            Object tm = obtainTetheringManager();
             if (tm == null) {
                 return "error:tethering_service_null";
             }
@@ -106,7 +131,7 @@ public final class DeviceNetworkController {
                 return "ok:stopped";
             }
 
-            // Build TetheringManager.TetheringRequest(TETHERING_WIFI) with entitlement UI disabled
+            // Build TetheringManager.TetheringRequest(TETHERING_WIFI) with entitlement check bypassed
             Class<?> reqClass = Class.forName("android.net.TetheringManager$TetheringRequest");
             Class<?> builderClass = Class.forName("android.net.TetheringManager$TetheringRequest$Builder");
             Constructor<?> ctor = builderClass.getConstructor(int.class);
@@ -114,6 +139,11 @@ public final class DeviceNetworkController {
             try {
                 Method noUi = builderClass.getMethod("setShouldShowEntitlementUi", boolean.class);
                 noUi.invoke(builder, false);
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method exempt = builderClass.getMethod("setExemptFromEntitlementCheck", boolean.class);
+                exempt.invoke(builder, true);
             } catch (Throwable ignored) {
             }
             Object req = builderClass.getMethod("build").invoke(builder);

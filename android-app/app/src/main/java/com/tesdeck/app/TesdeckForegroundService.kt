@@ -147,6 +147,10 @@ class TesdeckForegroundService : Service() {
     private var activePort: Int = 8080
     @Volatile
     private var daemonActive: Boolean = false
+    @Volatile
+    private var carNetworkApplied: Boolean = false
+    @Volatile
+    private var lastCarConnectTriggerMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -189,6 +193,18 @@ class TesdeckForegroundService : Service() {
                 cancelPendingDisconnect()
                 val cfg = CarAutoConfig.loadLastServerConfig(applicationContext)
                 activePort = cfg.port
+                val now = System.currentTimeMillis()
+                val cur = _state.value
+                if (cur.running && carNetworkApplied) {
+                    startForegroundCompat(buildNotification("실행 중", cfg.port, cur.tlsActive, cur.tlsPort))
+                    CarAutoConfig.saveLastAutoStatus(applicationContext, "차량 재연결 감지 · 이미 실행 중")
+                    return START_STICKY
+                }
+                if (cur.starting && (now - lastCarConnectTriggerMs) < 12_000L) {
+                    startForegroundCompat(buildNotification("차량 연결 감지 · 자동 시작 중...", cfg.port, false, 0))
+                    return START_STICKY
+                }
+                lastCarConnectTriggerMs = now
                 startForegroundCompat(buildNotification("차량 연결 감지 · 자동 시작 중...", cfg.port, false, 0))
                 _state.value = ServiceState(
                     running = false,
@@ -200,6 +216,13 @@ class TesdeckForegroundService : Service() {
             }
             ACTION_CAR_DISCONNECTED -> {
                 val autoCfg = CarAutoConfig.load(applicationContext)
+                val cur = _state.value
+                val anythingRunning = daemonActive || cur.running || cur.starting || TesdeckVpnService.state.value.active
+                if (!anythingRunning) {
+                    startForegroundCompat(buildNotification("대기 중", activePort, false, 0))
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val delayMs = autoCfg.disconnectDelaySec * 1000L
                 cancelPendingDisconnect()
                 startForegroundCompat(
@@ -239,6 +262,15 @@ class TesdeckForegroundService : Service() {
                 // If daemon is already alive on loopback, reuse it instead of requiring Wireless ADB again
                 var infoJson = TesdeckAdbManager.queryLoopbackInfo(cfg.port)
                 if (infoJson == null || !infoJson.contains("\"running\":true")) {
+                    // Fast-path: resume UID 2000 Standby helper (works offline on cellular LTE/5G!)
+                    infoJson = TesdeckAdbManager.resumeStandbyEngine(
+                        applicationContext,
+                        cfg,
+                        certBytes,
+                        certPass
+                    )
+                }
+                if (infoJson == null || !infoJson.contains("\"running\":true")) {
                     val adbConnected = try {
                         TesdeckAdbManager.ensureConnected(applicationContext, 4500L)
                     } catch (_: Throwable) {
@@ -250,8 +282,11 @@ class TesdeckForegroundService : Service() {
                         val wifiAdbOn = TesdeckAdbManager.isWirelessDebuggingEnabled(applicationContext)
                         val reason = when {
                             !devOn -> "개발자 옵션이 꺼져 있습니다. 상단 '기기 연결 권한' 1단계를 먼저 완료해 주세요."
-                            !wifiAdbOn -> "무선 디버깅이 꺼져 있습니다. 개발자 옵션에서 '무선 디버깅'을 켜주세요."
+                            !wifiAdbOn -> "무선 디버깅이 꺼져 있습니다. Wi-Fi 연결 상태에서 'tesdeck 시작'을 1회 실행하면 이후 오프라인에서도 자동 시작됩니다."
                             else -> "무선 디버깅 페어링이 필요합니다. 상단 '무선 페어링 시작' 버튼을 눌러 6자리 코드를 입력해 주세요."
+                        }
+                        if (carAutoConnect) {
+                            CarAutoConfig.saveLastAutoStatus(applicationContext, "자동 시작 실패: $reason")
                         }
                         fail(reason)
                         return@Thread
@@ -283,6 +318,19 @@ class TesdeckForegroundService : Service() {
                             port = cfg.port
                         )
                         Log.i("tesdeck", "Car connect network apply: $netRes")
+                        val netOk = netRes != null && netRes.contains("\"ok\":true")
+                        carNetworkApplied = true
+                        CarAutoConfig.saveLastAutoStatus(
+                            applicationContext,
+                            if (netOk) {
+                                "승차 자동화 완료 (Wi-Fi/데이터/핫스팟 적용됨)"
+                            } else {
+                                "승차 자동화 일부 오류: ${netRes ?: "응답 없음"}"
+                            }
+                        )
+                    } else {
+                        carNetworkApplied = true
+                        CarAutoConfig.saveLastAutoStatus(applicationContext, "승차 자동화 완료 (엔진 시작됨)")
                     }
                 }
 
@@ -301,6 +349,9 @@ class TesdeckForegroundService : Service() {
 
                 markRunning(cfg, certBytes != null, infoJson)
             } catch (t: Throwable) {
+                if (carAutoConnect) {
+                    CarAutoConfig.saveLastAutoStatus(applicationContext, "자동 시작 오류: ${t.message}")
+                }
                 fail("엔진 시작 실패: ${t.message}")
             }
         }.start()
@@ -313,7 +364,7 @@ class TesdeckForegroundService : Service() {
                 if (TesdeckVpnService.state.value.active) {
                     TesdeckVpnService.stop(applicationContext)
                 }
-                // 2) Turn Hotspot OFF and restore Wi-Fi ON via still-running UID 2000 daemon on loopback!
+                // 2) Turn Hotspot OFF and restore Wi-Fi ON via UID 2000 daemon on loopback!
                 val hotspotAct = if (autoCfg.enableHotspotOnConnect) "off" else null
                 val wifiAct = if (autoCfg.restoreWifiOnDisconnect) "on" else null
                 if (hotspotAct != null || wifiAct != null) {
@@ -325,10 +376,11 @@ class TesdeckForegroundService : Service() {
                     )
                     Log.i("tesdeck", "Car disconnect network restore: $netRes")
                 }
+                CarAutoConfig.saveLastAutoStatus(applicationContext, "하차 자동 복구 완료 (대기 모드 전환)")
             } catch (t: Throwable) {
                 Log.w("tesdeck", "Car disconnect cleanup warning: ${t.message}")
             } finally {
-                // 3) Shut down daemon and stop service cleanly
+                // 3) Put daemon into 0%-CPU Standby mode and stop foreground service cleanly
                 shutdownAll(preserveError = false)
                 mainHandler.post { stopSelf() }
             }
@@ -375,6 +427,7 @@ class TesdeckForegroundService : Service() {
         val wasActive = daemonActive
         val portToStop = activePort
         daemonActive = false
+        carNetworkApplied = false
 
         // Always stop local VPN together when stopping tesdeck manually
         if (!preserveError && TesdeckVpnService.state.value.active) {
@@ -384,7 +437,8 @@ class TesdeckForegroundService : Service() {
         if (!preserveError || wasActive) {
             Thread {
                 try {
-                    TesdeckAdbManager.stopDaemon(applicationContext, portToStop)
+                    // Enter 0%-CPU Standby mode so offline Bluetooth automation works without Wi-Fi/ADB
+                    TesdeckAdbManager.standbyDaemon(applicationContext, portToStop)
                 } catch (_: Throwable) {
                 }
             }.start()
