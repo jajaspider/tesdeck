@@ -55,6 +55,7 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
     private final Object pipelineLock = new Object();
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile long lastWakeMs = 0L;
+    private volatile long lastCongestionMs = 0L;
     private volatile Runnable onShutdownCallback;
 
     public TesdeckEngine() {
@@ -100,12 +101,22 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
         keepAwakeExecutor.scheduleAtFixedRate(() -> {
             try {
                 WebServer srv = webServer;
-                if (running.get() && !mirrorMode && srv != null && srv.getClientCount() > 0) {
-                    ensureDisplayAwake(true);
+                if (running.get() && srv != null && srv.getClientCount() > 0) {
+                    if (!mirrorMode) {
+                        ensureDisplayAwake(true);
+                    }
+                    // Smoothly recover ABR bitrate toward target after 10s without congestion
+                    long sinceCongestion = System.currentTimeMillis() - lastCongestionMs;
+                    int curBr = encoder.getDynamicBitrate();
+                    int targetBr = encoder.getBitrate();
+                    if (sinceCongestion > 10_000L && curBr < targetBr) {
+                        int stepped = Math.min(targetBr, (int) (curBr * 1.25f));
+                        encoder.setDynamicBitrate(stepped);
+                    }
                 }
             } catch (Throwable ignored) {
             }
-        }, 15, 15, TimeUnit.SECONDS);
+        }, 5, 5, TimeUnit.SECONDS);
 
         if (!mirrorMode) {
             final String launchPkg = cfg.initialLaunchPackage;
@@ -426,6 +437,18 @@ public final class TesdeckEngine implements WebServer.ControlHandler {
             encoder.requestSyncFrame();
         } catch (Throwable ignored) {
         }
+    }
+
+    @Override
+    public void onClientCongestion(WebServer.WsClient client, long writeDurationMs) {
+        long now = System.currentTimeMillis();
+        lastCongestionMs = now;
+        int curBr = encoder.getDynamicBitrate();
+        int reduced = Math.max(1_000_000, (int) (curBr * 0.72f));
+        if (reduced < curBr) {
+            encoder.setDynamicBitrate(reduced);
+        }
+        encoder.requestSyncFrame();
     }
 
     @Override

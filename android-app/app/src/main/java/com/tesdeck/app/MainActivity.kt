@@ -49,10 +49,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     private val presets = listOf(
-        Preset("Crisp Wide (1600×1000 · 200dpi · 30fps · 6Mbps)", 1600, 1000, 200, 30, 6_000_000),
-        Preset("Tesla FHD+ (1920×1200 · 220dpi · 30fps · 8Mbps)", 1920, 1200, 220, 30, 8_000_000),
-        Preset("Tesla Ultra (1920×1200 · 220dpi · 60fps · 10Mbps)", 1920, 1200, 220, 60, 10_000_000),
-        Preset("Balanced (1280×800 · 200dpi · 30fps · 4Mbps)", 1280, 800, 200, 30, 4_000_000),
+        Preset("Crisp Wide (1600×1000 · 200dpi · 30fps · 4Mbps)", 1600, 1000, 200, 30, 4_000_000),
+        Preset("Tesla FHD+ (1920×1200 · 220dpi · 30fps · 6Mbps)", 1920, 1200, 220, 30, 6_000_000),
+        Preset("Tesla Ultra (1920×1200 · 220dpi · 60fps · 8Mbps)", 1920, 1200, 220, 60, 8_000_000),
+        Preset("Balanced (1280×800 · 200dpi · 30fps · 3Mbps)", 1280, 800, 200, 30, 3_000_000),
         Preset("MCU2 Eco (1024×640 · 180dpi · 15fps · 1.5Mbps)", 1024, 640, 180, 15, 1_500_000)
     )
 

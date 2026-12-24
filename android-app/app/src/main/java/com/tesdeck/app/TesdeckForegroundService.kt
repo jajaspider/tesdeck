@@ -29,7 +29,7 @@ class TesdeckForegroundService : Service() {
         val height: Int = 1000,
         val dpi: Int = 200,
         val fps: Int = 30,
-        val bitrate: Int = 6_000_000,
+        val bitrate: Int = 4_000_000,
         val mirror: Boolean = false,
         val decor: Boolean = false,
         val enableLocalVpn: Boolean = true

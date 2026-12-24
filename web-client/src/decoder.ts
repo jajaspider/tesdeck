@@ -41,10 +41,14 @@ export class HybridH264Decoder {
   private configuredCodec = '';
   private configuredWidth = 0;
   private configuredHeight = 0;
+  private pendingFrame: VideoFrame | null = null;
+  private rafId: number | null = null;
+  private lastKeyframeReqMs = 0;
 
   // WASM TinyH264 worker state
   private wasmWorker: Worker | null = null;
   private wasmReady = false;
+  private wasmInFlight = 0;
   private wasmPendingNalus: Uint8Array[] = [];
   private yuvRenderer: YuvCanvasRenderer | null = null;
 
@@ -136,25 +140,54 @@ export class HybridH264Decoder {
     this.callbacks.onCanvasCreated(canvas);
   }
 
+  private requestKeyframeThrottled(): void {
+    const now = performance.now();
+    if (now - this.lastKeyframeReqMs >= 600) {
+      this.lastKeyframeReqMs = now;
+      this.callbacks.onRequestKeyframe();
+    }
+  }
+
+  private scheduleFramePaint(frame: VideoFrame): void {
+    // Coalesce burst frames to display VSync: drop any unrendered older frame immediately
+    if (this.pendingFrame) {
+      try {
+        this.pendingFrame.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.pendingFrame = frame;
+    if (this.rafId !== null) return;
+
+    this.rafId = window.requestAnimationFrame(() => {
+      this.rafId = null;
+      const f = this.pendingFrame;
+      this.pendingFrame = null;
+      if (!f) return;
+      try {
+        if (this.canvas && this.ctx2d) {
+          const w = f.displayWidth || f.codedWidth;
+          const h = f.displayHeight || f.codedHeight;
+          if (this.canvas.width !== w || this.canvas.height !== h) {
+            this.canvas.width = w;
+            this.canvas.height = h;
+          }
+          this.ctx2d.drawImage(f, 0, 0, w, h);
+          this.callbacks.onFrameRendered(w, h);
+        }
+      } finally {
+        f.close();
+      }
+    });
+  }
+
   private initWebCodecs(): void {
     this.webCodecsConfigured = false;
     this.waitingForKeyframe = true;
     this.videoDecoder = new VideoDecoder({
       output: (frame: VideoFrame) => {
-        try {
-          if (this.canvas && this.ctx2d) {
-            const w = frame.displayWidth || frame.codedWidth;
-            const h = frame.displayHeight || frame.codedHeight;
-            if (this.canvas.width !== w || this.canvas.height !== h) {
-              this.canvas.width = w;
-              this.canvas.height = h;
-            }
-            this.ctx2d.drawImage(frame, 0, 0, w, h);
-            this.callbacks.onFrameRendered(w, h);
-          }
-        } finally {
-          frame.close();
-        }
+        this.scheduleFramePaint(frame);
       },
       error: (err: DOMException) => {
         console.error('[tesdeck] WebCodecs decode error:', err);
@@ -162,7 +195,7 @@ export class HybridH264Decoder {
           this.selectEngine('wasm');
         } else {
           this.waitingForKeyframe = true;
-          this.callbacks.onRequestKeyframe();
+          this.requestKeyframeThrottled();
         }
       },
     });
@@ -202,6 +235,7 @@ export class HybridH264Decoder {
 
   private initWasm(): void {
     this.wasmReady = false;
+    this.wasmInFlight = 0;
     this.wasmPendingNalus = [];
     this.waitingForKeyframe = true;
 
@@ -215,6 +249,7 @@ export class HybridH264Decoder {
         }
         this.wasmPendingNalus = [];
       } else if (msg.type === 'pictureReady') {
+        if (this.wasmInFlight > 0) this.wasmInFlight--;
         if (this.yuvRenderer) {
           const yuv = new Uint8Array(msg.data);
           this.yuvRenderer.render(yuv, msg.width, msg.height);
@@ -286,11 +321,22 @@ export class HybridH264Decoder {
       if (this.waitingForKeyframe && !isKey) {
         return;
       }
-      // Drop stale delta frames if decoder queue backs up
-      if (!isKey && this.videoDecoder && this.videoDecoder.decodeQueueSize > 3) {
-        this.waitingForKeyframe = true;
-        this.callbacks.onRequestKeyframe();
-        return;
+      // Hard latency guard: if decoder queue backs up (>2 frames), reset decoder to dump stale frames
+      if (this.videoDecoder && this.videoDecoder.decodeQueueSize > (isKey ? 4 : 2)) {
+        try {
+          this.videoDecoder.reset();
+          this.webCodecsConfigured = false;
+          if (this.lastConfig) {
+            this.configureWebCodecs(packet.width, packet.height, this.lastConfig);
+          }
+        } catch {
+          // fall through
+        }
+        if (!isKey) {
+          this.waitingForKeyframe = true;
+          this.requestKeyframeThrottled();
+          return;
+        }
       }
 
       const data = isKey && this.lastConfig
@@ -311,19 +357,27 @@ export class HybridH264Decoder {
       } catch (err) {
         console.error('[tesdeck] VideoDecoder.decode error:', err);
         this.waitingForKeyframe = true;
-        this.callbacks.onRequestKeyframe();
+        this.requestKeyframeThrottled();
       }
       return;
     }
 
-    // WASM TinyH264 path
+    // WASM TinyH264 path with bounded in-flight frames (prevents unbounded queue growth!)
     if (this.waitingForKeyframe && !isKey) {
+      return;
+    }
+    if (!isKey && this.wasmInFlight > 2) {
+      this.waitingForKeyframe = true;
+      this.requestKeyframeThrottled();
       return;
     }
     if (isKey) {
       this.waitingForKeyframe = false;
     }
     const nalus = splitAnnexBNalus(packet.payload);
+    if (nalus.length > 0 && this.wasmReady) {
+      this.wasmInFlight = Math.min(this.wasmInFlight + 1, 8);
+    }
     for (const nalu of nalus) {
       if (this.wasmReady) {
         this.postNaluToWasm(nalu);
@@ -334,6 +388,18 @@ export class HybridH264Decoder {
   }
 
   public teardown(): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.pendingFrame) {
+      try {
+        this.pendingFrame.close();
+      } catch {
+        // ignore
+      }
+      this.pendingFrame = null;
+    }
     if (this.videoDecoder) {
       try {
         this.videoDecoder.close();
@@ -352,6 +418,7 @@ export class HybridH264Decoder {
       }
       this.wasmWorker = null;
       this.wasmReady = false;
+      this.wasmInFlight = 0;
       this.wasmPendingNalus = [];
     }
   }

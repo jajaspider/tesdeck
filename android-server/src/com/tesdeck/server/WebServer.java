@@ -51,6 +51,7 @@ public final class WebServer {
         JSONObject getServerInfo();
         byte[] getAppIconPng(String packageName);
         default void onShutdownRequested() {}
+        default void onClientCongestion(WsClient client, long writeDurationMs) {}
         default JSONObject onDeviceControlRequested(String wifi, String data, String hotspot) {
             return new JSONObject();
         }
@@ -148,6 +149,11 @@ public final class WebServer {
                 try {
                     Socket sock = serverSocket.accept();
                     sock.setTcpNoDelay(true);
+                    try {
+                        // Cap kernel TCP send buffer to avoid multi-second video queue bloat on Wi-Fi hiccups
+                        sock.setSendBufferSize(65536);
+                    } catch (Throwable ignored) {
+                    }
                     executor.submit(() -> handleConnection(sock));
                 } catch (IOException e) {
                     if (running.get()) {
@@ -188,6 +194,10 @@ public final class WebServer {
                     try {
                         Socket sock = sslSock.accept();
                         sock.setTcpNoDelay(true);
+                        try {
+                            sock.setSendBufferSize(65536);
+                        } catch (Throwable ignored) {
+                        }
                         executor.submit(() -> handleConnection(sock));
                     } catch (IOException e) {
                         if (running.get()) {
@@ -371,7 +381,7 @@ public final class WebServer {
         out.write(resp.getBytes(StandardCharsets.US_ASCII));
         out.flush();
 
-        WsClient client = new WsClient(socket, out);
+        WsClient client = new WsClient(socket, out, handler);
         clients.add(client);
         executor.submit(client::writeLoop);
         System.out.println("[tesdeck] WebSocket client connected (total=" + clients.size() + ")");
@@ -528,22 +538,33 @@ public final class WebServer {
             final int opcode;
             final byte[] payload;
             final boolean important;
+            final long createdNs;
 
             Frame(int opcode, byte[] payload, boolean important) {
                 this.opcode = opcode;
                 this.payload = payload;
                 this.important = important;
+                this.createdNs = System.nanoTime();
             }
         }
 
+        private static final int MAX_VIDEO_QUEUE = 4;
+        private static final long SLOW_WRITE_CONGESTION_MS = 120L;
+
         private final Socket socket;
         private final OutputStream out;
-        private final ArrayBlockingQueue<Frame> queue = new ArrayBlockingQueue<>(48);
+        private final ControlHandler handler;
+        private final ArrayBlockingQueue<Frame> controlQueue = new ArrayBlockingQueue<>(32);
+        private final ArrayBlockingQueue<Frame> videoQueue = new ArrayBlockingQueue<>(MAX_VIDEO_QUEUE);
+        private final Object queueSignal = new Object();
         private final AtomicBoolean open = new AtomicBoolean(true);
+        private volatile boolean awaitingKeyframe = false;
+        private volatile long lastCongestionNotifyMs = 0L;
 
-        WsClient(Socket socket, OutputStream out) {
+        WsClient(Socket socket, OutputStream out, ControlHandler handler) {
             this.socket = socket;
             this.out = out;
+            this.handler = handler;
         }
 
         public boolean isOpen() {
@@ -551,24 +572,72 @@ public final class WebServer {
         }
 
         public void enqueueBinary(byte[] payload, boolean important) {
-            enqueueRaw(0x02, payload, important);
+            if (!open.get()) return;
+            // Drop delta frames cleanly while waiting for a fresh keyframe after congestion
+            if (!important && awaitingKeyframe) {
+                return;
+            }
+            if (important) {
+                // Config (0x01) or Keyframe (0x02): clear any stale queued frames if queue is backing up
+                boolean isKeyframe = payload.length > 0 && payload[0] == VideoEncoder.PACKET_KEYFRAME;
+                if (isKeyframe) {
+                    awaitingKeyframe = false;
+                    if (videoQueue.size() >= 2) {
+                        videoQueue.clear();
+                    }
+                }
+                if (!videoQueue.offer(new Frame(0x02, payload, true))) {
+                    videoQueue.clear();
+                    videoQueue.offer(new Frame(0x02, payload, true));
+                }
+            } else {
+                if (!videoQueue.offer(new Frame(0x02, payload, false))) {
+                    // Queue full (>4 frames): flush stale video frames immediately & ask encoder for a clean IDR!
+                    videoQueue.clear();
+                    awaitingKeyframe = true;
+                    notifyCongestion(0L);
+                    return;
+                }
+            }
+            synchronized (queueSignal) {
+                queueSignal.notifyAll();
+            }
         }
 
         public void enqueueText(String text) {
-            enqueueRaw(0x01, text.getBytes(StandardCharsets.UTF_8), true);
+            if (!open.get()) return;
+            Frame f = new Frame(0x01, text.getBytes(StandardCharsets.UTF_8), true);
+            if (!controlQueue.offer(f)) {
+                controlQueue.poll();
+                controlQueue.offer(f);
+            }
+            synchronized (queueSignal) {
+                queueSignal.notifyAll();
+            }
         }
 
         void enqueueRaw(int opcode, byte[] payload, boolean important) {
-            if (!open.get()) return;
-            Frame frame = new Frame(opcode, payload, important);
-            if (queue.offer(frame)) {
+            if (opcode == 0x02) {
+                enqueueBinary(payload, important);
                 return;
             }
-            // Queue full: drop oldest non-important frame to prevent latency buildup
-            if (important) {
-                Frame polled = queue.poll();
-                if (polled != null) {
-                    queue.offer(frame);
+            if (!open.get()) return;
+            Frame f = new Frame(opcode, payload, important);
+            if (!controlQueue.offer(f)) {
+                controlQueue.poll();
+                controlQueue.offer(f);
+            }
+            synchronized (queueSignal) {
+                queueSignal.notifyAll();
+            }
+        }
+
+        private void notifyCongestion(long writeMs) {
+            long now = System.currentTimeMillis();
+            if (now - lastCongestionNotifyMs >= 800L) {
+                lastCongestionNotifyMs = now;
+                if (handler != null) {
+                    handler.onClientCongestion(this, writeMs);
                 }
             }
         }
@@ -576,8 +645,39 @@ public final class WebServer {
         void writeLoop() {
             try {
                 while (open.get()) {
-                    Frame f = queue.take();
+                    // Always drain high-priority control frames (pong, touch/app responses) before video!
+                    Frame f = controlQueue.poll();
+                    boolean isVideo = false;
+                    if (f == null) {
+                        f = videoQueue.poll();
+                        isVideo = (f != null);
+                    }
+                    if (f == null) {
+                        synchronized (queueSignal) {
+                            if (open.get() && controlQueue.isEmpty() && videoQueue.isEmpty()) {
+                                queueSignal.wait(200);
+                            }
+                        }
+                        continue;
+                    }
+                    // If a non-important video frame sat in queue >180ms, drop to next keyframe
+                    if (isVideo && !f.important) {
+                        long ageMs = (System.nanoTime() - f.createdNs) / 1_000_000L;
+                        if (ageMs > 180L) {
+                            videoQueue.clear();
+                            awaitingKeyframe = true;
+                            notifyCongestion(ageMs);
+                            continue;
+                        }
+                    }
+                    long t0 = System.nanoTime();
                     writeWsFrame(f.opcode, f.payload);
+                    if (isVideo) {
+                        long writeMs = (System.nanoTime() - t0) / 1_000_000L;
+                        if (writeMs >= SLOW_WRITE_CONGESTION_MS) {
+                            notifyCongestion(writeMs);
+                        }
+                    }
                 }
             } catch (Throwable ignored) {
             } finally {
@@ -585,28 +685,39 @@ public final class WebServer {
             }
         }
 
+        /**
+         * Packs WebSocket frame header + payload into a single contiguous buffer so SSLSocket/TCP
+         * emits ONE TLS record per frame instead of 3-4 tiny fragmented records.
+         */
         private void writeWsFrame(int opcode, byte[] payload) throws IOException {
             int len = payload.length;
-            out.write(0x80 | (opcode & 0x0F));
+            int headerLen = (len <= 125) ? 2 : (len <= 65535 ? 4 : 10);
+            byte[] packet = new byte[headerLen + len];
+            packet[0] = (byte) (0x80 | (opcode & 0x0F));
             if (len <= 125) {
-                out.write(len);
+                packet[1] = (byte) len;
             } else if (len <= 65535) {
-                out.write(126);
-                out.write((len >>> 8) & 0xFF);
-                out.write(len & 0xFF);
+                packet[1] = 126;
+                packet[2] = (byte) ((len >>> 8) & 0xFF);
+                packet[3] = (byte) (len & 0xFF);
             } else {
-                out.write(127);
-                for (int i = 7; i >= 0; i--) {
-                    out.write((int) (((long) len >>> (8 * i)) & 0xFF));
+                packet[1] = 127;
+                for (int i = 0; i < 8; i++) {
+                    packet[2 + i] = (byte) (((long) len >>> (8 * (7 - i))) & 0xFF);
                 }
             }
-            out.write(payload);
+            System.arraycopy(payload, 0, packet, headerLen, len);
+            out.write(packet);
             out.flush();
         }
 
         public void close() {
             if (open.compareAndSet(true, false)) {
-                queue.clear();
+                controlQueue.clear();
+                videoQueue.clear();
+                synchronized (queueSignal) {
+                    queueSignal.notifyAll();
+                }
                 try {
                     socket.close();
                 } catch (IOException ignored) {

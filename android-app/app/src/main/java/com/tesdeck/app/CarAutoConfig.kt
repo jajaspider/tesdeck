@@ -108,7 +108,7 @@ object CarAutoConfig {
             height = p.getInt(KEY_HEIGHT, 1000),
             dpi = p.getInt(KEY_DPI, 200),
             fps = p.getInt(KEY_FPS, 30),
-            bitrate = p.getInt(KEY_BITRATE, 6_000_000),
+            bitrate = p.getInt(KEY_BITRATE, 4_000_000),
             mirror = p.getBoolean(KEY_MIRROR, false),
             decor = p.getBoolean(KEY_DECOR, false)
         )

@@ -36,6 +36,7 @@ public final class VideoEncoder {
     private volatile int height;
     private volatile int fps;
     private volatile int bitrate;
+    private volatile int dynamicBitrate;
 
     public VideoEncoder(FrameListener listener) {
         this.listener = listener;
@@ -48,6 +49,7 @@ public final class VideoEncoder {
         this.height = VirtualDisplayController.alignEven(height);
         this.fps = Math.max(5, Math.min(60, fps));
         this.bitrate = Math.max(300_000, Math.min(20_000_000, bitrate));
+        this.dynamicBitrate = this.bitrate;
         this.lastConfigData = null;
         this.lastKeyframeData = null;
         this.lastKeyframePtsUs = 0L;
@@ -55,18 +57,29 @@ public final class VideoEncoder {
         codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
 
         boolean configured = false;
-        // First try Constrained Baseline (no B-frames; compatible with both WebCodecs and WASM decoders)
+        // First try Constrained Baseline + CBR (no B-frames, smooth bitrate without map-scroll bursts)
         try {
-            MediaFormat fmt = createFormat(this.width, this.height, this.fps, this.bitrate, true);
+            MediaFormat fmt = createFormat(this.width, this.height, this.fps, this.bitrate, true, true);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             configured = true;
         } catch (Throwable t) {
-            System.err.println("[tesdeck] Baseline profile configure failed, retrying default profile: " + t.getMessage());
+            System.err.println("[tesdeck] Baseline+CBR configure failed, retrying Baseline+VBR: " + t.getMessage());
             codec.reset();
         }
 
         if (!configured) {
-            MediaFormat fmt = createFormat(this.width, this.height, this.fps, this.bitrate, false);
+            try {
+                MediaFormat fmt = createFormat(this.width, this.height, this.fps, this.bitrate, true, false);
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                configured = true;
+            } catch (Throwable t) {
+                System.err.println("[tesdeck] Baseline+VBR configure failed, retrying default profile: " + t.getMessage());
+                codec.reset();
+            }
+        }
+
+        if (!configured) {
+            MediaFormat fmt = createFormat(this.width, this.height, this.fps, this.bitrate, false, false);
             codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         }
 
@@ -83,16 +96,22 @@ public final class VideoEncoder {
         return inputSurface;
     }
 
-    private static MediaFormat createFormat(int width, int height, int fps, int bitrate, boolean forceBaseline) {
+    private static MediaFormat createFormat(int width, int height, int fps, int bitrate, boolean forceBaseline, boolean preferCbr) {
         MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
         fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bitrate);
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
-        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2);
-        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L);
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 3);
+        // Repeat static frame every 500ms (2fps idle) instead of 100ms (10fps) to cut heat & Wi-Fi traffic
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L);
         fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
-        fmt.setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR);
+        fmt.setInteger(
+                MediaFormat.KEY_BITRATE_MODE,
+                preferCbr
+                        ? MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                        : MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        );
         try {
             fmt.setInteger(MediaFormat.KEY_LATENCY, 1);
         } catch (Throwable ignored) {
@@ -177,6 +196,33 @@ public final class VideoEncoder {
                 System.err.println("[tesdeck] requestSyncFrame error: " + t.getMessage());
             }
         }
+    }
+
+    /**
+     * Dynamically adjusts H.264 encoder bitrate in-flight without restarting the encoder
+     * (WebRTC-style adaptive bitrate on top of low-latency WebSocket).
+     */
+    public void setDynamicBitrate(int newBitrate) {
+        int clamped = Math.max(800_000, Math.min(this.bitrate, newBitrate));
+        if (Math.abs(clamped - this.dynamicBitrate) < 150_000) {
+            return;
+        }
+        MediaCodec current = codec;
+        if (current != null && running.get()) {
+            try {
+                Bundle params = new Bundle();
+                params.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped);
+                current.setParameters(params);
+                this.dynamicBitrate = clamped;
+                System.out.println("[tesdeck] ABR bitrate -> " + (clamped / 1000) + "kbps");
+            } catch (Throwable t) {
+                System.err.println("[tesdeck] setDynamicBitrate error: " + t.getMessage());
+            }
+        }
+    }
+
+    public int getDynamicBitrate() {
+        return dynamicBitrate;
     }
 
     public byte[] getLastConfigData() {

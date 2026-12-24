@@ -160,6 +160,10 @@ function createAppIconImg(pkg: string, label: string, className?: string): HTMLI
   return img;
 }
 
+let lastHudWidth = 0;
+let lastHudHeight = 0;
+let overlayHidden = false;
+
 const decoder = new HybridH264Decoder(canvasHost, {
   onCanvasCreated(canvas) {
     activeCanvas = canvas;
@@ -172,8 +176,15 @@ const decoder = new HybridH264Decoder(canvasHost, {
   },
   onFrameRendered(width, height) {
     renderedFrames++;
-    hudRes.textContent = `${width}×${height}`;
-    overlayStatus.classList.remove('visible');
+    if (width !== lastHudWidth || height !== lastHudHeight) {
+      lastHudWidth = width;
+      lastHudHeight = height;
+      hudRes.textContent = `${width}×${height}`;
+    }
+    if (!overlayHidden) {
+      overlayHidden = true;
+      overlayStatus.classList.remove('visible');
+    }
   },
   onRequestKeyframe() {
     sendJson({ type: 'keyframe' });
@@ -280,6 +291,7 @@ function connect(): void {
   }
 
   const url = getWsUrl();
+  overlayHidden = false;
   overlayStatus.classList.add('visible');
   statusText.textContent = `연결 중... (${url})`;
   btnRetry.classList.add('hidden');
@@ -339,6 +351,7 @@ function connect(): void {
   };
 
   socket.onclose = () => {
+    overlayHidden = false;
     overlayStatus.classList.add('visible');
     const delayMs = Math.min(4000, 1000 + reconnectAttempt * 500);
     reconnectAttempt++;
@@ -368,8 +381,20 @@ let touchEventsSent = 0;
 function bindCanvasInput(canvas: HTMLCanvasElement): void {
   let lastPointerTouchMs = 0;
   const activeTouchIds = new Set<number>();
+  const lastMoveSentMs = new Map<number, number>();
 
   const sendTouch = (action: 'down' | 'move' | 'up' | 'cancel', id: number, clientX: number, clientY: number) => {
+    if (action === 'move') {
+      const now = performance.now();
+      const prev = lastMoveSentMs.get(id) ?? 0;
+      // Coalesce high-rate touch moves (~60Hz) and shed moves if socket send buffer is backed up
+      if (now - prev < 16 || (ws && ws.bufferedAmount > 32768)) {
+        return;
+      }
+      lastMoveSentMs.set(id, now);
+    } else if (action === 'up' || action === 'cancel') {
+      lastMoveSentMs.delete(id);
+    }
     const pt = getNormalizedCoords(canvas, clientX, clientY);
     touchEventsSent++;
     sendJson({ type: 'touch', action, id, x: pt.x, y: pt.y });
